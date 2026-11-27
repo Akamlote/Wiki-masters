@@ -86,6 +86,20 @@ La connexion est chiffrée (TLS). Pour qu’elle soit aussi authentifiée, tél�
 
 Pour de bonnes performances, hébergez le serveur Node dans la même région que le projet Supabase : chaque requête de l’API fait plusieurs allers-retours vers la base.
 
+## Déploiement sur Vercel
+
+Vercel sert le front-end compilé (`dist/`) et exécute l’API dans une fonction serverless, `api/index.js`, vers laquelle `vercel.json` redirige toutes les routes `/api/*`. La base doit être hébergée, par exemple sur Supabase : le mode PGlite local ne fonctionne pas sur Vercel.
+
+1. Dans **Vercel → Project → Settings → Environment Variables**, ajoutez `DATABASE_URL` pour l’environnement *Production* (et *Preview* si besoin). Prenez la chaîne **Transaction pooler** de Supabase (port `6543`), mieux adaptée au serverless :
+   ```
+   postgresql://postgres.<ref-projet>:<mot-de-passe>@aws-0-<region>.pooler.supabase.com:6543/postgres
+   ```
+   Si vous utilisez la boutique, ajoutez aussi `STRIPE_SECRET_KEY`.
+2. Déployez la branche qui contient la migration PostgreSQL. Les variables d’environnement ne s’appliquent qu’aux déploiements lancés après leur ajout : redéployez après les avoir modifiées.
+3. Vérifiez `https://<votre-domaine>/api/health` : la réponse doit être `{"ok":true,...}`.
+
+`vercel.json` place la fonction dans la région `dub1` (Dublin), à côté d’un projet Supabase en `eu-west-1`. Changez-la si votre projet Supabase est dans une autre région. Chaque instance ouvre au plus 3 connexions (`DATABASE_POOL_SIZE` pour modifier cette valeur). Les enchères expirées et les combats bloqués sont réglés à l’arrivée des requêtes, puisqu’aucun minuteur ne tourne en continu en serverless.
+
 ## Tests
 
 ```sh

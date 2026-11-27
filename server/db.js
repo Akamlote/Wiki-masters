@@ -3,6 +3,8 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 const SCHEMA_SQL = readFileSync(new URL("./schema.sql", import.meta.url), "utf8");
+// Tables and indexes the schema declares, used to skip re-running it on every start.
+const SCHEMA_OBJECTS = [...SCHEMA_SQL.matchAll(/CREATE (?:UNIQUE )?(?:TABLE|INDEX) IF NOT EXISTS (\w+)/g)].map((match) => match[1]);
 // Every write transaction takes this advisory lock first, so transactions run one at a time,
 // exactly like SQLite's BEGIN IMMEDIATE did. Coin balances, auctions and trades rely on it.
 const WRITE_LOCK_KEY = 72_746_001;
@@ -76,7 +78,8 @@ async function createPgDriver(connectionString) {
     connectionString: url.toString(),
     ssl: sslConfig(connectionString),
     types,
-    max: Number(process.env.DATABASE_POOL_SIZE) || 10,
+    // Serverless instances are many and short-lived: keep each one's share of connections small.
+    max: Number(process.env.DATABASE_POOL_SIZE) || (process.env.VERCEL ? 3 : 10),
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 15_000,
   });
@@ -172,12 +175,24 @@ export async function openDatabase(target = process.env.DATABASE_URL || resolve(
     close: () => driver.close(),
   };
   try {
-    await db.exec(SCHEMA_SQL);
+    // ALTER TABLE … ENABLE ROW LEVEL SECURITY takes an exclusive lock even when nothing changes,
+    // so the schema is only applied when a table, an index or RLS is missing. This matters on
+    // Vercel, where every cold start opens the database again.
+    if (!(await schemaIsCurrent(db))) await db.exec(SCHEMA_SQL);
   } catch (error) {
     await db.close().catch(() => {});
     throw error;
   }
   return db;
+}
+
+async function schemaIsCurrent(db) {
+  const row = await db.get(`
+    SELECT COUNT(*) AS ready
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = current_schema() AND c.relname = ANY(?) AND (c.relkind <> 'r' OR c.relrowsecurity)
+  `, SCHEMA_OBJECTS);
+  return row.ready === SCHEMA_OBJECTS.length;
 }
 
 export function withTransaction(db, callback) {

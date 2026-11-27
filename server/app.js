@@ -259,7 +259,10 @@ export function createApiHandler(db) {
 
   function limitAuthAttempts(req) {
     const now = Date.now();
-    const remoteAddress = req.headers["cf-connecting-ip"] || req.socket.remoteAddress || "unknown";
+    // On Vercel every request comes through its proxy, which sets x-real-ip to the client address
+    // (and cannot be spoofed by the client); elsewhere those headers are not trusted.
+    const remoteAddress = (process.env.VERCEL && req.headers["x-real-ip"])
+      || req.headers["cf-connecting-ip"] || req.socket.remoteAddress || "unknown";
     const attempts = authAttempts.get(remoteAddress);
     if (!attempts || attempts.resetAt <= now) {
       if (!attempts && authAttempts.size >= 1000) {
