@@ -177,7 +177,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 3px solid 
 }
 .article-content h3 a:hover,
 .article-content h3 .article-title-button:hover { color: var(--rarity); text-decoration: underline; text-underline-offset: 3px; }
-.article-extract { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; min-height: 52px; margin: 10px 0 15px; color: #a8a4b3; font-size: 11px; line-height: 1.65; }
+.article-extract { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; margin: 8px 0 12px; color: #a8a4b3; font-size: 11px; line-height: 1.5; }
 .article-extract.summary-loading { color: color-mix(in srgb, var(--violet) 69%, white); animation: summary-pulse 1.35s ease-in-out infinite alternate; }
 @keyframes summary-pulse { to { opacity: .55; } }
 .attribution { margin-top: auto; padding-top: 11px; border-top: 1px solid color-mix(in srgb, var(--violet) 10%, transparent); font-size: 10px; line-height: 1.6; overflow-wrap: anywhere; }
@@ -1799,7 +1799,7 @@ h1, h2, h3, h4, h5, h6 { font-family: var(--font-display) !important; }
 .guild-leaderboard { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .guild-member {
   display: grid;
-  grid-template-columns: 35px 42px minmax(0, 1fr) 65px 75px 90px;
+  grid-template-columns: 35px 42px minmax(0, 1fr) 65px 75px 80px 90px;
   align-items: center;
   gap: 12px;
   min-height: 76px;
@@ -1831,11 +1831,18 @@ h1, h2, h3, h4, h5, h6 { font-family: var(--font-display) !important; }
 .guild-rank-1 { color: #ffe087; }.guild-rank-2 { color: #d5e0ef; }.guild-rank-3 { color: #efa987; }
 .guild-avatar { width: 38px; height: 38px; display: grid; place-items: center; border: 1px solid color-mix(in srgb, var(--violet) 30%, transparent); border-radius: 12px; color: color-mix(in srgb, var(--violet) 30%, white); background: linear-gradient(145deg,color-mix(in srgb, var(--violet) 50%, black),#242338); font-weight: 750; }
 .guild-member-name { display: grid; gap: 4px; min-width: 0; }
+.guild-member-identity { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .guild-member-name strong { overflow: hidden; color: color-mix(in srgb, var(--violet) 14%, white); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+.guild-online-indicator, .friend-online-label i { display: inline-block; flex: 0 0 8px; width: 8px; height: 8px; border-radius: 50%; background: #54e78f; box-shadow: 0 0 9px #54e78f99; animation: presence-pulse 1.5s ease-in-out infinite; }
+.guild-country-flag { font-size: 14px; line-height: 1; }
+.friend-online-label { display: inline-flex; align-items: center; gap: 5px; color: #83e9a7; font-size: 9px; white-space: nowrap; }
+.friend-online-label i { flex-basis: 6px; width: 6px; height: 6px; }
+@keyframes presence-pulse { 50% { opacity: .42; transform: scale(.78); } }
 .guild-member-name small, .guild-stat small { color: #898598; font: 8px var(--mono); letter-spacing: .06em; text-transform: uppercase; }
 .guild-stat { display: grid; justify-items: end; gap: 4px; }
 .guild-stat strong { color: color-mix(in srgb, var(--violet) 49%, white); font-size: 15px; }
 .guild-score strong { color: #ffe087; }
+.guild-coins strong { color: #ffdc84; }
 .guild-empty, .guild-empty-hint { color: #9691a5; font-size: 11px; }
 .guild-empty-hint { padding: 12px 0; }
 .trade-invite-success { margin: -8px 0 20px; padding: 11px 14px; border: 1px solid rgba(111,230,179,.28); border-radius: 9px; color: #9bf0c8; background: rgba(54,157,111,.1); font-size: 11px; }
@@ -1848,11 +1855,11 @@ h1, h2, h3, h4, h5, h6 { font-family: var(--font-display) !important; }
 }
 @media (max-width: 600px) {
   .guild-member { padding: 0; }
-  .guild-member-link { grid-template-columns: 26px 36px minmax(0,1fr) 42px 50px 58px; gap: 5px; padding: 9px; }
-  .guild-avatar { width: 33px; height: 33px; }
+  .guild-member-link { grid-template-columns: 22px 30px minmax(0,1fr) 32px 35px 46px 48px; gap: 4px; padding: 8px; }
+  .guild-avatar { width: 30px; height: 30px; }
   .guild-member-name strong { font-size: 11px; }
-  .guild-member-name small, .guild-stat small { font-size: 7px; }
-  .guild-stat strong { font-size: 13px; }
+  .guild-member-name small, .guild-stat small { font-size: 6px; letter-spacing: 0; }
+  .guild-stat strong { font-size: 10px; }
 }
 
 .account-menu { gap: 9px; }
@@ -2173,6 +2180,11 @@ h1, h2, h3, h4, h5, h6 { font-family: var(--font-display) !important; }
   background: linear-gradient(145deg, rgba(255,255,255,.035), rgba(255,255,255,.012));
 }
 .settings-section { margin: 10px 0 30px; }
+.settings-country-panel { display: grid; gap: 9px; }
+.settings-country-panel h2 { margin: 4px 0; color: color-mix(in srgb, var(--violet) 12%, white); font-size: 19px; }
+.settings-country-panel p:not(.eyebrow) { margin: 0; color: #9b96a9; font-size: 10px; line-height: 1.5; }
+.settings-country-panel label { margin-top: 4px; color: #d4cedf; font-size: 10px; font-weight: 650; }
+.settings-country-panel select { width: min(100%, 360px); min-height: 40px; padding: 8px 11px; border: 1px solid rgba(255,255,255,.13); border-radius: 8px; color: #eeeaf6; background: #191821; font: inherit; }
 .settings-toggle { display: inline-flex; align-items: center; gap: 9px; padding: 10px 16px; border: 1px solid color-mix(in srgb, var(--violet) 18%, transparent); border-radius: 30px; color: #cfc9dc; background: rgba(255,255,255,.03); font-size: 11px; font-weight: 650; cursor: pointer; transition: background .18s, border-color .18s; }
 .settings-toggle:hover { background: rgba(255,255,255,.06); }
 .settings-toggle svg { flex: 0 0 auto; }
@@ -2227,6 +2239,7 @@ h1, h2, h3, h4, h5, h6 { font-family: var(--font-display) !important; }
 }
 @media (prefers-reduced-motion: reduce) {
   .app-toast, .app-toast-progress { animation-duration: .01ms; }
+  .guild-online-indicator, .friend-online-label i { animation: none; }
   .action-popup-card { animation-duration: .01ms; }
   .theme-option { transition: none; }
 }
@@ -2870,10 +2883,8 @@ h1, h2, h3, h4, h5, h6 { font-family: var(--font-display) !important; }
 }
 
 @media (min-width: 1200px) {
-  .profile-collection .card-grid { grid-template-columns: repeat(8,minmax(0,1fr)); gap: 9px; }
-  .profile-collection .card-grid .card-image { height: 124px; flex-basis: 124px; }
+  .profile-collection .card-grid { grid-template-columns: repeat(6,minmax(0,1fr)); gap: 10px; }
   .profile-collection .card-grid .article-content { padding: 8px; }
-  .profile-collection .card-grid .article-content h3 { font-size: 11px; }
 }
 @media (min-width: 681px) and (max-width: 1199px) {
   .profile-collection .card-grid { grid-template-columns: repeat(4,minmax(0,1fr)); }
@@ -3158,6 +3169,35 @@ h1, h2, h3, h4, h5, h6 { font-family: var(--font-display) !important; }
   .collection-page .site-header .account-menu {
     width: auto;
   }
+}
+
+.card-grid .article-content h3 {
+  display: -webkit-box;
+  min-height: 0;
+  overflow: hidden;
+  font-size: clamp(10px, 1vw, 14px);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.card-grid .article-extract {
+  min-height: 0;
+  font-size: clamp(8px, .72vw, 10px);
+}
+.profile-collection .card-grid .article-extract {
+  min-height: 0;
+}
+
+.article-card .card-image,
+.market-card-art,
+.market-create-card-art,
+.trade-visual-art,
+.battle-deck-option-art,
+.battle-attack-options .battle-deck-option-art,
+.battle-visible-card > i {
+  height: auto;
+  min-height: 0;
+  aspect-ratio: 5 / 7;
+  flex: 0 0 auto;
 }
 
 @keyframes pack-header-exit {
@@ -3585,7 +3625,7 @@ h1, h2, h3, h4, h5, h6 { font-family: var(--font-display) !important; }
   width: 100%;
   height: auto;
   min-height: 0;
-  aspect-ratio: .72;
+  aspect-ratio: 5 / 7;
   place-items: center;
   padding: 7px;
   overflow: hidden;

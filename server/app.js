@@ -10,7 +10,9 @@ import { withTransaction } from "./db.js";
 import { createEconomy } from "./economy.js";
 import { createProgression } from "./progression.js";
 import { createSocial } from "./social.js";
+import { isCountryCode } from "../src/countries.js";
 import { createRiskDuel } from "./risk-duel.js";
+import { createRiskDuo } from "./risk-duo.js";
 import { DEFAULT_THEME_ID, THEME_IDS } from "../src/themes.js";
 import { AVATAR_IDS } from "../src/avatars.js";
 import { XP_BY_RARITY, XP_PER_COLLECTED_CARD } from "../src/progression.js";
@@ -232,6 +234,7 @@ export function createApiHandler(db) {
   const progression = createProgression(db, economy);
   const social = createSocial(db, economy, progression);
   const riskDuel = createRiskDuel(db, economy, progression);
+  const riskDuo = createRiskDuo(db, economy, progression);
   const shop = createShop(db);
   const authAttempts = new Map();
   const packOpenAttempts = new Map();
@@ -447,6 +450,11 @@ export function createApiHandler(db) {
         json(res, 200, { booster: allBoosterPayload(syncAllBoosterStates(db, user), !!user.battle_pass_active), progression: progression.progressionSummary(freshUser) });
         return true;
       }
+      if (method === "POST" && path === "/api/presence") {
+        db.prepare("UPDATE users SET last_seen_at = ? WHERE id = ?").run(new Date().toISOString(), user.id);
+        json(res, 200, { ok: true });
+        return true;
+      }
       if (method === "POST" && path === "/api/profile") {
         const body = await readJson(req);
         const current = JSON.parse(user.profile_json);
@@ -460,7 +468,8 @@ export function createApiHandler(db) {
             ? body.avatarId
             : (current.avatarId || "");
         const avatarImage = body.avatarImage === null ? "" : validAvatarImage(body.avatarImage ?? current.avatarImage);
-        if (!displayName || !THEME_IDS.has(theme) || requestedFeaturedCardIds.some((id) => typeof id !== "string")) throw new HttpError(400, "Le profil, le thème ou les cartes à la une sont invalides.");
+        const countryCode = typeof body.countryCode === "string" ? body.countryCode.trim().toUpperCase() : current.countryCode || "";
+        if (!displayName || !THEME_IDS.has(theme) || requestedFeaturedCardIds.some((id) => typeof id !== "string") || (countryCode && !isCountryCode(countryCode))) throw new HttpError(400, "Le profil, le thème, le pays ou les cartes à la une sont invalides.");
         if (avatarId && !AVATAR_IDS.has(avatarId)) throw new HttpError(400, "Choisissez une photo de profil valide.");
         const owned = new Set(db.prepare("SELECT asset_id FROM cards WHERE owner_id = ?").all(user.id).map((row) => row.asset_id));
         if (ownsFeaturedUpdate && (new Set(requestedFeaturedCardIds).size !== requestedFeaturedCardIds.length || requestedFeaturedCardIds.some((id) => !owned.has(id)))) {
@@ -469,7 +478,7 @@ export function createApiHandler(db) {
         const featuredCardIds = ownsFeaturedUpdate
           ? requestedFeaturedCardIds
           : requestedFeaturedCardIds.filter((id) => owned.has(id));
-        const profile = { ...current, displayName, featuredCardIds, theme, avatarId, avatarImage };
+        const profile = { ...current, displayName, featuredCardIds, theme, avatarId, avatarImage, countryCode };
         db.prepare("UPDATE users SET profile_json = ? WHERE id = ?").run(JSON.stringify(profile), user.id);
         json(res, 200, { profile });
         return true;
@@ -600,6 +609,16 @@ export function createApiHandler(db) {
         json(res, 200, { profile: social.friendProfile(user.id, Number(friendProfileMatch[1])) });
         return true;
       }
+      const friendMessagesMatch = path.match(/^\/api\/friends\/([1-9]\d*)\/messages$/);
+      if (friendMessagesMatch && method === "GET") {
+        json(res, 200, social.listDirectMessages(user.id, Number(friendMessagesMatch[1])));
+        return true;
+      }
+      if (friendMessagesMatch && method === "POST") {
+        const body = await readJson(req);
+        json(res, 201, social.sendDirectMessage(user.id, Number(friendMessagesMatch[1]), body.body));
+        return true;
+      }
       if (method === "GET" && path === "/api/guild/leaderboard") {
         json(res, 200, { leaderboard: social.friendLeaderboard(user.id) });
         return true;
@@ -703,6 +722,43 @@ export function createApiHandler(db) {
       if (method === "POST" && path === "/api/risk-duels") {
         const body = await readJson(req);
         json(res, 201, riskDuel.createRiskDuel(user.id, body));
+        return true;
+      }
+      if (method === "GET" && path === "/api/risk-duos") {
+        json(res, 200, riskDuo.listRiskDuos(user.id));
+        return true;
+      }
+      if (method === "POST" && path === "/api/risk-duos") {
+        const body = await readJson(req);
+        json(res, 201, riskDuo.createRiskDuo(user.id, body));
+        return true;
+      }
+      const riskDuoResponseMatch = path.match(/^\/api\/risk-duos\/([0-9a-f-]{36})\/(accept|decline)$/i);
+      if (method === "POST" && riskDuoResponseMatch) {
+        const [, riskDuoId, action] = riskDuoResponseMatch;
+        json(res, 200, riskDuo.respondRiskDuo(user.id, riskDuoId, action === "accept"));
+        return true;
+      }
+      const riskDuoCancelMatch = path.match(/^\/api\/risk-duos\/([0-9a-f-]{36})\/cancel$/i);
+      if (method === "POST" && riskDuoCancelMatch) {
+        json(res, 200, riskDuo.cancelRiskDuo(user.id, riskDuoCancelMatch[1]));
+        return true;
+      }
+      const riskDuoForfeitMatch = path.match(/^\/api\/risk-duos\/([0-9a-f-]{36})\/forfeit$/i);
+      if (method === "POST" && riskDuoForfeitMatch) {
+        json(res, 200, riskDuo.forfeitRiskDuo(user.id, riskDuoForfeitMatch[1]));
+        return true;
+      }
+      const riskDuoCardMatch = path.match(/^\/api\/risk-duos\/([0-9a-f-]{36})\/card$/i);
+      if (method === "POST" && riskDuoCardMatch) {
+        const body = await readJson(req);
+        json(res, 200, riskDuo.setRiskDuoCard(user.id, riskDuoCardMatch[1], body.assetId));
+        return true;
+      }
+      const riskDuoAttackMatch = path.match(/^\/api\/risk-duos\/([0-9a-f-]{36})\/attack$/i);
+      if (method === "POST" && riskDuoAttackMatch) {
+        const body = await readJson(req);
+        json(res, 200, riskDuo.attackRiskDuo(user.id, riskDuoAttackMatch[1], body.percent, body.targetId));
         return true;
       }
       const riskDuelResponseMatch = path.match(/^\/api\/risk-duels\/([0-9a-f-]{36})\/(accept|decline)$/i);

@@ -114,6 +114,19 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
   assert.equal(themeUpdateWithStaleShowcase.response.status, 200);
   assert.equal(themeUpdateWithStaleShowcase.payload.profile.theme, "ruby");
   assert.deepEqual(themeUpdateWithStaleShowcase.payload.profile.featuredCardIds, []);
+  const countryUpdate = await request("/profile", {
+    method: "POST",
+    cookie: seller.cookie,
+    body: { countryCode: "fr" },
+  });
+  assert.equal(countryUpdate.response.status, 200);
+  assert.equal(countryUpdate.payload.profile.countryCode, "FR");
+  const invalidCountry = await request("/profile", {
+    method: "POST",
+    cookie: seller.cookie,
+    body: { countryCode: "ZZ" },
+  });
+  assert.equal(invalidCountry.response.status, 400);
   const restoreTheme = await request("/profile", {
     method: "POST",
     cookie: seller.cookie,
@@ -234,6 +247,19 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
     body: {},
   });
   assert.equal(acceptFriend.response.status, 200);
+  const presence = await request("/presence", { method: "POST", cookie: seller.cookie, body: {} });
+  assert.equal(presence.response.status, 200);
+  assert.ok(db.prepare("SELECT last_seen_at FROM users WHERE id = ?").get(seller.user.id).last_seen_at);
+  const sentMessage = await request(`/friends/${bidder.user.id}/messages`, {
+    method: "POST",
+    cookie: seller.cookie,
+    body: { body: "Salut, on joue ?" },
+  });
+  assert.equal(sentMessage.response.status, 201);
+  const receivedMessages = await request(`/friends/${seller.user.id}/messages`, { cookie: bidder.cookie });
+  assert.equal(receivedMessages.response.status, 200);
+  assert.equal(receivedMessages.payload.messages[0].body, "Salut, on joue ?");
+  assert.equal(receivedMessages.payload.messages[0].isMine, false);
   await request("/profile", {
     method: "POST",
     cookie: seller.cookie,
@@ -243,6 +269,7 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
   assert.equal(friendProfile.response.status, 200);
   assert.equal(friendProfile.payload.profile.username, "seller");
   assert.equal(friendProfile.payload.profile.displayName, "Seller Prime");
+  assert.equal(friendProfile.payload.profile.countryCode, "FR");
   assert.deepEqual(friendProfile.payload.profile.featuredCardIds, [friendCardId]);
   assert.ok(friendProfile.payload.profile.cards.some((card) => card.assetId === friendCardId));
   assert.equal("email" in friendProfile.payload.profile, false);
@@ -636,6 +663,8 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
   assert.equal(guild.response.status, 200);
   assert.deepEqual(guild.payload.leaderboard.map(({ username }) => username).sort(), ["bidder", "seller"]);
   assert.equal(guild.payload.leaderboard.find((member) => member.username === "bidder").isYou, true);
+  assert.equal(guild.payload.leaderboard.find((member) => member.username === "seller").countryCode, "FR");
+  assert.equal(guild.payload.leaderboard.find((member) => member.username === "seller").isOnline, true);
   assert.equal(guild.payload.leaderboard.find((member) => member.username === "bidder").battlePoints,
     db.prepare("SELECT battle_points FROM users WHERE id = ?").get(bidder.user.id).battle_points);
   assert.equal("email" in guild.payload.leaderboard[0], false);
@@ -649,7 +678,154 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
   assert.equal(refreshedBidder.payload.user.progression.battlePoints, db.prepare("SELECT battle_points FROM users WHERE id = ?").get(bidder.user.id).battle_points);
   assert.equal(refreshedBidder.payload.user.coins, db.prepare("SELECT coins FROM users WHERE id = ?").get(bidder.user.id).coins);
 
+  const duoPlayers = await Promise.all([
+    register("teammate@example.test", "teammate"),
+    register("opponent-one@example.test", "opponentone"),
+    register("opponent-two@example.test", "opponenttwo"),
+  ]);
+  const duoCardIds = new Map([[seller.user.id, addCard(db, seller.user.id, "Risk Duo seller")]]);
+  for (const player of duoPlayers) {
+    const requestFriendship = await request("/friends/requests", {
+      method: "POST",
+      cookie: seller.cookie,
+      body: { username: player.user.username },
+    });
+    const acceptFriendship = await request(`/friends/requests/${requestFriendship.payload.id}/accept`, {
+      method: "POST",
+      cookie: player.cookie,
+      body: {},
+    });
+    assert.equal(acceptFriendship.response.status, 200);
+    duoCardIds.set(player.user.id, addCard(db, player.user.id, `Risk Duo ${player.user.username}`));
+  }
+  const duo = await request("/risk-duos", {
+    method: "POST",
+    cookie: seller.cookie,
+    body: {
+      teammateId: duoPlayers[0].user.id,
+      opponentIds: [duoPlayers[1].user.id, duoPlayers[2].user.id],
+    },
+  });
+  assert.equal(duo.response.status, 201);
+  for (const player of duoPlayers) {
+    const duoNotification = await request("/notifications", { cookie: player.cookie });
+    assert.equal(duoNotification.payload.notifications.some((item) => item.kind === "risk_duo_invite" && item.actionValid), true);
+  }
+  for (const player of duoPlayers.slice(0, 2)) {
+    const accepted = await request(`/risk-duos/${duo.payload.id}/accept`, {
+      method: "POST",
+      cookie: player.cookie,
+      body: {},
+    });
+    assert.equal(accepted.payload.status, "pending");
+  }
+  const finalAcceptance = await request(`/risk-duos/${duo.payload.id}/accept`, {
+    method: "POST",
+    cookie: duoPlayers[2].cookie,
+    body: {},
+  });
+  assert.equal(finalAcceptance.payload.status, "selecting");
+  const duelCards = [seller.user, ...duoPlayers.map((player) => player.user)]
+    .map((player) => [player, duoCardIds.get(player.id)]);
+  for (const [player, assetId] of duelCards) {
+    const selected = await request(`/risk-duos/${duo.payload.id}/card`, {
+      method: "POST",
+      cookie: [seller, ...duoPlayers].find((account) => account.user.id === player.id).cookie,
+      body: { assetId },
+    });
+    assert.equal(selected.response.status, 200);
+  }
+  const activeDuo = await request("/risk-duos", { cookie: seller.cookie });
+  const activeDuoGame = activeDuo.payload.riskDuos.find((item) => item.id === duo.payload.id);
+  assert.equal(activeDuoGame.status, "active");
+  assert.equal(activeDuoGame.players.length, 4);
+  assert.equal(activeDuoGame.attackerId, seller.user.id);
+  const friendlyTarget = await request(`/risk-duos/${duo.payload.id}/attack`, {
+    method: "POST",
+    cookie: seller.cookie,
+    body: { percent: 5, targetId: duoPlayers[0].user.id },
+  });
+  assert.equal(friendlyTarget.response.status, 400);
+  const duoAttack = await request(`/risk-duos/${duo.payload.id}/attack`, {
+    method: "POST",
+    cookie: seller.cookie,
+    body: { percent: 5, targetId: duoPlayers[1].user.id },
+  });
+  assert.equal(duoAttack.response.status, 200);
+  assert.equal(duoAttack.payload.duel.attackerId, duoPlayers[0].user.id);
+  const opponentOneCoins = db.prepare("SELECT coins FROM users WHERE id = ?").get(duoPlayers[1].user.id).coins;
+  const opponentTwoCoins = db.prepare("SELECT coins FROM users WHERE id = ?").get(duoPlayers[2].user.id).coins;
+  const leftDuo = await request(`/risk-duos/${duo.payload.id}/forfeit`, {
+    method: "POST",
+    cookie: seller.cookie,
+    body: {},
+  });
+  assert.equal(leftDuo.response.status, 200);
+  assert.equal(leftDuo.payload.duel.winnerTeam, "B");
+  assert.equal(leftDuo.payload.duel.mode, "classic");
+  assert.deepEqual(leftDuo.payload.duel.cardTransfers, []);
+  assert.equal(db.prepare("SELECT owner_id FROM cards WHERE asset_id = ?").get(duoCardIds.get(seller.user.id)).owner_id, seller.user.id);
+  assert.equal(db.prepare("SELECT coins FROM users WHERE id = ?").get(duoPlayers[1].user.id).coins, opponentOneCoins + leftDuo.payload.duel.coinReward);
+  assert.equal(db.prepare("SELECT coins FROM users WHERE id = ?").get(duoPlayers[2].user.id).coins, opponentTwoCoins + leftDuo.payload.duel.coinReward);
+
+  const deathmatchDuo = await request("/risk-duos", {
+    method: "POST",
+    cookie: seller.cookie,
+    body: {
+      teammateId: duoPlayers[0].user.id,
+      opponentIds: [duoPlayers[1].user.id, duoPlayers[2].user.id],
+      mode: "deathmatch",
+    },
+  });
+  assert.equal(deathmatchDuo.response.status, 201);
+  const pendingDuoList = await request("/risk-duos", { cookie: seller.cookie });
+  assert.equal(pendingDuoList.payload.riskDuos.find((item) => item.id === deathmatchDuo.payload.id).mode, "deathmatch");
+  for (const player of duoPlayers) {
+    const accepted = await request(`/risk-duos/${deathmatchDuo.payload.id}/accept`, {
+      method: "POST",
+      cookie: player.cookie,
+      body: {},
+    });
+    assert.equal(accepted.response.status, 200);
+  }
+  for (const [player, assetId] of duelCards) {
+    const selected = await request(`/risk-duos/${deathmatchDuo.payload.id}/card`, {
+      method: "POST",
+      cookie: [seller, ...duoPlayers].find((account) => account.user.id === player.id).cookie,
+      body: { assetId },
+    });
+    assert.equal(selected.response.status, 200);
+  }
+  for (const [player, assetId] of duelCards) {
+    const lockedCard = db.prepare("SELECT state, lock_id FROM cards WHERE asset_id = ?").get(assetId);
+    assert.equal(lockedCard.state, "trade");
+    assert.equal(lockedCard.lock_id, `risk-duo:${deathmatchDuo.payload.id}`);
+  }
+  const deathmatchForfeit = await request(`/risk-duos/${deathmatchDuo.payload.id}/forfeit`, {
+    method: "POST",
+    cookie: seller.cookie,
+    body: {},
+  });
+  assert.equal(deathmatchForfeit.response.status, 200);
+  assert.deepEqual(deathmatchForfeit.payload.duel.cardTransfers.map((transfer) => transfer.toPlayerId), [
+    duoPlayers[1].user.id,
+    duoPlayers[2].user.id,
+  ]);
+  assert.equal(db.prepare("SELECT owner_id FROM cards WHERE asset_id = ?").get(duoCardIds.get(seller.user.id)).owner_id, duoPlayers[1].user.id);
+  assert.equal(db.prepare("SELECT owner_id FROM cards WHERE asset_id = ?").get(duoCardIds.get(duoPlayers[0].user.id)).owner_id, duoPlayers[2].user.id);
+  assert.equal(db.prepare("SELECT state FROM cards WHERE asset_id = ?").get(duoCardIds.get(duoPlayers[1].user.id)).state, "owned");
+  assert.equal(db.prepare("SELECT state FROM cards WHERE asset_id = ?").get(duoCardIds.get(duoPlayers[2].user.id)).state, "owned");
+
   const visitor = await register("visitor@example.test", "visitor");
+  const privateMessages = await request(`/friends/${seller.user.id}/messages`, { cookie: visitor.cookie });
+  assert.equal(privateMessages.response.status, 400);
+  assert.match(privateMessages.payload.error, /amis acceptés/i);
+  const privateMessageSend = await request(`/friends/${seller.user.id}/messages`, {
+    method: "POST",
+    cookie: visitor.cookie,
+    body: { body: "Un message non autorisé" },
+  });
+  assert.equal(privateMessageSend.response.status, 400);
   const privateProfile = await request(`/friends/${seller.user.id}/profile`, { cookie: visitor.cookie });
   assert.equal(privateProfile.response.status, 400);
   assert.match(privateProfile.payload.error, /visible uniquement entre amis/i);

@@ -163,8 +163,10 @@ test("friend profile stats average currently collected cards and exclude sold ca
     totalAttack: 2000,
     totalDefense: 3000,
     totalPower: 7000,
+    coins: 100,
     battlePoints: 0,
   });
+  assert.equal(social.friendLeaderboard(sellerId).find((member) => member.username === "firstbidder").coins, 100);
   assert.equal(profile.cards.some((card) => card.title === "Sold profile card"), false);
 });
 

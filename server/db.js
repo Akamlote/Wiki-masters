@@ -17,6 +17,7 @@ export function openDatabase(filename = resolve("data", "wiki-wonders.sqlite")) 
       password_hash TEXT NOT NULL,
       coins INTEGER NOT NULL DEFAULT 0 CHECK (coins >= 0),
       profile_json TEXT NOT NULL DEFAULT '{}',
+      last_seen_at TEXT,
       legacy_imported INTEGER NOT NULL DEFAULT 0 CHECK (legacy_imported IN (0, 1)),
       booster_charges INTEGER NOT NULL DEFAULT 10 CHECK (booster_charges >= 0),
       booster_updated_at INTEGER NOT NULL DEFAULT 0,
@@ -74,6 +75,16 @@ export function openDatabase(filename = resolve("data", "wiki-wonders.sqlite")) 
       CHECK (requester_id != recipient_id),
       UNIQUE (requester_id, recipient_id)
     );
+    CREATE TABLE IF NOT EXISTS direct_messages (
+      id INTEGER PRIMARY KEY,
+      sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 1000),
+      created_at TEXT NOT NULL,
+      read_at TEXT,
+      CHECK (sender_id != recipient_id)
+    );
+    CREATE INDEX IF NOT EXISTS direct_messages_pair ON direct_messages(sender_id, recipient_id, id DESC);
     CREATE TABLE IF NOT EXISTS trades (
       id TEXT PRIMARY KEY,
       proposer_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -111,6 +122,7 @@ export function openDatabase(filename = resolve("data", "wiki-wonders.sqlite")) 
       proposer_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'selecting', 'active', 'completed', 'declined', 'cancelled')),
+      mode TEXT NOT NULL DEFAULT 'classic' CHECK (mode IN ('classic', 'deathmatch')),
       proposer_card_json TEXT,
       recipient_card_json TEXT,
       proposer_hp INTEGER NOT NULL DEFAULT 100,
@@ -120,11 +132,35 @@ export function openDatabase(filename = resolve("data", "wiki-wonders.sqlite")) 
       winner_id INTEGER REFERENCES users(id),
       forfeited_by INTEGER REFERENCES users(id),
       coin_reward INTEGER NOT NULL DEFAULT 0,
+      card_transfers_json TEXT NOT NULL DEFAULT '[]',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       CHECK (proposer_id != recipient_id)
     );
     CREATE INDEX IF NOT EXISTS risk_duels_players_status ON risk_duels(proposer_id, recipient_id, status);
+    CREATE TABLE IF NOT EXISTS risk_duo_duels (
+      id TEXT PRIMARY KEY,
+      proposer_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      teammate_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      opponent_one_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      opponent_two_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'selecting', 'active', 'completed', 'declined', 'cancelled')),
+      mode TEXT NOT NULL DEFAULT 'classic' CHECK (mode IN ('classic', 'deathmatch')),
+      accepted_json TEXT NOT NULL DEFAULT '[]',
+      cards_json TEXT NOT NULL DEFAULT '{}',
+      hit_points_json TEXT NOT NULL DEFAULT '{}',
+      turn_index INTEGER NOT NULL DEFAULT 0,
+      log_json TEXT NOT NULL DEFAULT '[]',
+      winner_team TEXT,
+      forfeited_by INTEGER REFERENCES users(id),
+      coin_reward INTEGER NOT NULL DEFAULT 0,
+      card_transfers_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      CHECK (proposer_id != teammate_id AND proposer_id != opponent_one_id AND proposer_id != opponent_two_id
+        AND teammate_id != opponent_one_id AND teammate_id != opponent_two_id AND opponent_one_id != opponent_two_id)
+    );
+    CREATE INDEX IF NOT EXISTS risk_duo_players_status ON risk_duo_duels(proposer_id, teammate_id, opponent_one_id, opponent_two_id, status);
     CREATE TABLE IF NOT EXISTS notifications (
       id TEXT PRIMARY KEY,
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -155,9 +191,26 @@ export function openDatabase(filename = resolve("data", "wiki-wonders.sqlite")) 
     ["booster_legendary_charges", "INTEGER NOT NULL DEFAULT 1"],
     ["booster_legendary_updated_at", "INTEGER NOT NULL DEFAULT 0"],
     ["xp", "INTEGER NOT NULL DEFAULT 0"],
+    ["last_seen_at", "TEXT"],
   ];
   for (const [name, definition] of userMigrations) {
     if (!userColumns.has(name)) db.exec(`ALTER TABLE users ADD COLUMN ${name} ${definition}`);
+  }
+  const riskDuelColumns = new Set(db.prepare("PRAGMA table_info(risk_duels)").all().map((column) => column.name));
+  const riskDuelMigrations = [
+    ["mode", "TEXT NOT NULL DEFAULT 'classic' CHECK (mode IN ('classic', 'deathmatch'))"],
+    ["card_transfers_json", "TEXT NOT NULL DEFAULT '[]'"],
+  ];
+  for (const [name, definition] of riskDuelMigrations) {
+    if (!riskDuelColumns.has(name)) db.exec(`ALTER TABLE risk_duels ADD COLUMN ${name} ${definition}`);
+  }
+  const riskDuoColumns = new Set(db.prepare("PRAGMA table_info(risk_duo_duels)").all().map((column) => column.name));
+  const riskDuoMigrations = [
+    ["mode", "TEXT NOT NULL DEFAULT 'classic' CHECK (mode IN ('classic', 'deathmatch'))"],
+    ["card_transfers_json", "TEXT NOT NULL DEFAULT '[]'"],
+  ];
+  for (const [name, definition] of riskDuoMigrations) {
+    if (!riskDuoColumns.has(name)) db.exec(`ALTER TABLE risk_duo_duels ADD COLUMN ${name} ${definition}`);
   }
   const auctionColumns = new Set(db.prepare("PRAGMA table_info(auctions)").all().map((column) => column.name));
   if (!auctionColumns.has("created_at")) db.exec("ALTER TABLE auctions ADD COLUMN created_at TEXT NOT NULL DEFAULT ''");

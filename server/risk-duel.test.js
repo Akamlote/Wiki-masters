@@ -47,6 +47,7 @@ test("a risk duel can only be created between accepted friends", (t) => {
   const { db, riskDuel, proposerId, strangerId } = fixture();
   t.after(() => db.close());
   assert.throws(() => riskDuel.createRiskDuel(proposerId, { friendId: strangerId }), /ami/);
+  assert.throws(() => riskDuel.createRiskDuel(proposerId, { friendId: strangerId, mode: "invalid" }), /mode/i);
 });
 
 test("the full risk duel flow runs end to end: invite, accept, card pick, and authoritative attacks", (t) => {
@@ -64,6 +65,8 @@ test("the full risk duel flow runs end to end: invite, accept, card pick, and au
   assert.equal(riskDuel.setRiskDuelCard(recipientId, invite.id, recipientCard).status, "active");
 
   const started = riskDuel.listRiskDuels(proposerId).riskDuels[0];
+  assert.equal(started.mode, "classic");
+  assert.equal(db.prepare("SELECT state FROM cards WHERE asset_id = ?").get(proposerCard).state, "owned");
   assert.equal(started.hitPoints[proposerId], 100);
   assert.equal(started.hitPoints[recipientId], 100);
   // The stored cards must only ever carry cosmetic fields, never gameplay stats.
@@ -84,10 +87,12 @@ test("the server resolves attacks authoritatively until a winner is declared and
   t.after(() => db.close());
   const proposerCard = card(proposerId, "Attacker's cosmetic card");
   const recipientCard = card(recipientId, "Defender's cosmetic card");
-  const invite = riskDuel.createRiskDuel(proposerId, { friendId: recipientId });
+  const invite = riskDuel.createRiskDuel(proposerId, { friendId: recipientId, mode: "deathmatch" });
   riskDuel.respondRiskDuel(recipientId, invite.id, true);
   riskDuel.setRiskDuelCard(proposerId, invite.id, proposerCard);
   riskDuel.setRiskDuelCard(recipientId, invite.id, recipientCard);
+  assert.equal(db.prepare("SELECT state FROM cards WHERE asset_id = ?").get(proposerCard).state, "trade");
+  assert.equal(db.prepare("SELECT state FROM cards WHERE asset_id = ?").get(recipientCard).state, "trade");
 
   let finished = false;
   let turn = 0;
@@ -104,8 +109,12 @@ test("the server resolves attacks authoritatively until a winner is declared and
   assert.ok(finished, "the duel should reach 0 HP within a bounded number of authoritative attacks");
   const duel = riskDuel.listRiskDuels(proposerId).riskDuels[0];
   assert.equal(duel.status, "completed");
+  assert.equal(duel.mode, "deathmatch");
   assert.ok(duel.winnerId === proposerId || duel.winnerId === recipientId);
   assert.ok(duel.coinReward >= 10 && duel.coinReward <= 20);
+  const losingCard = duel.winnerId === proposerId ? recipientCard : proposerCard;
+  assert.equal(db.prepare("SELECT owner_id FROM cards WHERE asset_id = ?").get(losingCard).owner_id, duel.winnerId);
+  assert.deepEqual(duel.cardTransfers.map((transfer) => transfer.assetId), [losingCard]);
   const winnerCoins = db.prepare("SELECT coins FROM users WHERE id = ?").get(duel.winnerId).coins;
   assert.equal(winnerCoins, duel.coinReward);
 });
@@ -115,7 +124,7 @@ test("forfeiting a risk duel ends it immediately and rewards the remaining playe
   t.after(() => db.close());
   const proposerCard = card(proposerId, "Forfeiting player's card");
   const recipientCard = card(recipientId, "Remaining player's card");
-  const invite = riskDuel.createRiskDuel(proposerId, { friendId: recipientId });
+  const invite = riskDuel.createRiskDuel(proposerId, { friendId: recipientId, mode: "deathmatch" });
   riskDuel.respondRiskDuel(recipientId, invite.id, true);
   riskDuel.setRiskDuelCard(proposerId, invite.id, proposerCard);
   riskDuel.setRiskDuelCard(recipientId, invite.id, recipientCard);
@@ -123,8 +132,34 @@ test("forfeiting a risk duel ends it immediately and rewards the remaining playe
   const outcome = riskDuel.forfeitRiskDuel(proposerId, invite.id);
   assert.equal(outcome.winnerId, recipientId);
   assert.equal(outcome.forfeitedBy, proposerId);
+  assert.deepEqual(outcome.cardTransfers, [{
+    assetId: proposerCard,
+    title: "Forfeiting player's card",
+    fromPlayerId: proposerId,
+    toPlayerId: recipientId,
+  }]);
+  assert.equal(db.prepare("SELECT owner_id FROM cards WHERE asset_id = ?").get(proposerCard).owner_id, recipientId);
+  assert.equal(db.prepare("SELECT state FROM cards WHERE asset_id = ?").get(recipientCard).state, "owned");
   const duel = riskDuel.listRiskDuels(recipientId).riskDuels[0];
   assert.equal(duel.status, "completed");
   assert.equal(duel.forfeitedBy, proposerId);
   assert.equal(db.prepare("SELECT coins FROM users WHERE id = ?").get(recipientId).coins, duel.coinReward);
+});
+
+test("a classic risk duel keeps both cards when a player forfeits", (t) => {
+  const { db, riskDuel, proposerId, recipientId, card } = fixture();
+  t.after(() => db.close());
+  const proposerCard = card(proposerId, "Classic proposer card");
+  const recipientCard = card(recipientId, "Classic recipient card");
+  const invite = riskDuel.createRiskDuel(proposerId, { friendId: recipientId });
+  riskDuel.respondRiskDuel(recipientId, invite.id, true);
+  riskDuel.setRiskDuelCard(proposerId, invite.id, proposerCard);
+  riskDuel.setRiskDuelCard(recipientId, invite.id, recipientCard);
+
+  const outcome = riskDuel.forfeitRiskDuel(proposerId, invite.id);
+  assert.deepEqual(outcome.cardTransfers, []);
+  assert.equal(db.prepare("SELECT owner_id, state FROM cards WHERE asset_id = ?").get(proposerCard).owner_id, proposerId);
+  assert.equal(db.prepare("SELECT owner_id, state FROM cards WHERE asset_id = ?").get(recipientCard).owner_id, recipientId);
+  assert.equal(db.prepare("SELECT state FROM cards WHERE asset_id = ?").get(proposerCard).state, "owned");
+  assert.equal(db.prepare("SELECT state FROM cards WHERE asset_id = ?").get(recipientCard).state, "owned");
 });

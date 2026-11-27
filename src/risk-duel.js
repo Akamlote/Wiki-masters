@@ -7,6 +7,10 @@
 // stored or shown for a chosen card. Gameplay stats (attack/defense/power) are
 // intentionally never read here, so every card gives exactly the same odds and damage.
 export const RISK_DUEL_CARD_FIELDS = ["assetId", "title", "imageUrl", "rarity", "articleUrl"];
+export const RISK_DUEL_MODES = Object.freeze({
+  CLASSIC: "classic",
+  DEATHMATCH: "deathmatch",
+});
 
 export const RISK_DUEL_DAMAGE_OPTIONS = [5, 10, 20, 30, 40, 50, 60, 70, 80, 90];
 

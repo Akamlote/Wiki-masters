@@ -4,6 +4,7 @@ import { getRarity } from "../src/rarity.js";
 import { XP_RISK_DUEL_LOSS, XP_RISK_DUEL_WIN } from "../src/progression.js";
 import {
   RISK_DUEL_DAMAGE_OPTIONS,
+  RISK_DUEL_MODES,
   RISK_DUEL_STARTING_HP,
   RISK_DUEL_SUCCESS_RATES,
   resolveRiskDuelAttack,
@@ -48,6 +49,7 @@ export function createRiskDuel(db, economy, progression) {
       recipientId: duel.recipient_id,
       proposer: db.prepare("SELECT username FROM users WHERE id = ?").get(duel.proposer_id).username,
       recipient: db.prepare("SELECT username FROM users WHERE id = ?").get(duel.recipient_id).username,
+      mode: duel.mode || RISK_DUEL_MODES.CLASSIC,
       isIncoming: duel.recipient_id === userId,
       myId: userId,
       proposerCard: duel.proposer_card_json ? JSON.parse(duel.proposer_card_json) : null,
@@ -58,6 +60,7 @@ export function createRiskDuel(db, economy, progression) {
       winnerId: duel.winner_id || null,
       forfeitedBy: duel.forfeited_by || null,
       coinReward: duel.coin_reward || 0,
+      cardTransfers: JSON.parse(duel.card_transfers_json || "[]"),
       log: JSON.parse(duel.log_json),
       createdAt: duel.created_at,
       damageOptions: RISK_DUEL_DAMAGE_OPTIONS,
@@ -65,7 +68,24 @@ export function createRiskDuel(db, economy, progression) {
     };
   }
 
-  function createRiskDuelInvite(userId, { friendId }) {
+  function settleDuelCards(duel, winnerId, loserId) {
+    const lockId = `risk-duel:${duel.id}`;
+    const cardTransfers = [];
+    const loserCardJson = loserId === duel.proposer_id ? duel.proposer_card_json : duel.recipient_card_json;
+    if (duel.mode === RISK_DUEL_MODES.DEATHMATCH && loserCardJson) {
+      const card = JSON.parse(loserCardJson);
+      const transfer = db.prepare(`UPDATE cards SET owner_id = ?, state = 'owned', lock_id = NULL
+        WHERE asset_id = ? AND owner_id = ? AND state = 'trade' AND lock_id = ?`)
+        .run(winnerId, card.assetId, loserId, lockId);
+      if (transfer.changes !== 1) throw new Error("La carte perdante n’est plus verrouillée pour ce match à mort.");
+      cardTransfers.push({ assetId: card.assetId, title: card.title, fromPlayerId: loserId, toPlayerId: winnerId });
+    }
+    db.prepare("UPDATE cards SET state = 'owned', lock_id = NULL WHERE state = 'trade' AND lock_id = ?").run(lockId);
+    return cardTransfers;
+  }
+
+  function createRiskDuelInvite(userId, { friendId, mode = RISK_DUEL_MODES.CLASSIC }) {
+    if (!Object.values(RISK_DUEL_MODES).includes(mode)) throw new Error("Choisissez un mode de duel valide.");
     if (!Number.isSafeInteger(friendId) || friendId === userId) throw new Error("Choisissez un ami valide pour ce duel du risque.");
     const friendship = db.prepare(`SELECT id FROM friend_requests WHERE status = 'accepted'
       AND ((requester_id = ? AND recipient_id = ?) OR (requester_id = ? AND recipient_id = ?))`)
@@ -77,10 +97,13 @@ export function createRiskDuel(db, economy, progression) {
     if (busy) throw new Error("Un duel du risque est déjà en attente ou en cours avec cet ami.");
     const id = randomUUID();
     const now = new Date().toISOString();
-    db.prepare("INSERT INTO risk_duels (id, proposer_id, recipient_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)")
-      .run(id, userId, friendId, now, now);
+    db.prepare("INSERT INTO risk_duels (id, proposer_id, recipient_id, mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(id, userId, friendId, mode, now, now);
     const proposer = db.prepare("SELECT username FROM users WHERE id = ?").get(userId).username;
-    economy.notify(friendId, "risk_duel_invite", `${proposer} vous défie dans un duel du risque.`, { riskDuelId: id });
+    const invitationRules = mode === RISK_DUEL_MODES.DEATHMATCH
+      ? "un match à mort : la carte choisie par le perdant sera transférée au gagnant."
+      : "un duel classique, sans perte de carte.";
+    economy.notify(friendId, "risk_duel_invite", `${proposer} vous défie dans ${invitationRules}`, { riskDuelId: id });
     return { id };
   }
 
@@ -114,14 +137,19 @@ export function createRiskDuel(db, economy, progression) {
       if (!duel) throw new Error("Ce duel du risque ne peut plus être quitté.");
       const winnerId = duel.proposer_id === userId ? duel.recipient_id : duel.proposer_id;
       const coinReward = randomInt(10, 21);
-      db.prepare(`UPDATE risk_duels SET status = 'completed', winner_id = ?, forfeited_by = ?, coin_reward = ?, updated_at = ? WHERE id = ?`)
-        .run(winnerId, userId, coinReward, new Date().toISOString(), id);
+      const cardTransfers = settleDuelCards(duel, winnerId, userId);
+      db.prepare(`UPDATE risk_duels SET status = 'completed', winner_id = ?, forfeited_by = ?, coin_reward = ?,
+        card_transfers_json = ?, updated_at = ? WHERE id = ?`)
+        .run(winnerId, userId, coinReward, JSON.stringify(cardTransfers), new Date().toISOString(), id);
       db.prepare("UPDATE users SET coins = coins + ? WHERE id = ?").run(coinReward, winnerId);
       const quitter = db.prepare("SELECT username FROM users WHERE id = ?").get(userId)?.username || "Votre adversaire";
-      economy.notify(winnerId, "risk_duel_finished", `${quitter} a quitté le duel du risque. Vous gagnez ${coinReward} pièces.`, { riskDuelId: id, winnerId, coinReward, forfeited: true });
-      economy.notify(userId, "risk_duel_finished", "Vous avez quitté le duel du risque.", { riskDuelId: id, winnerId, coinReward: 0, forfeited: true });
+      const transferNotice = cardTransfers.length ? ` Vous récupérez aussi la carte « ${cardTransfers[0].title} ».` : "";
+      economy.notify(winnerId, "risk_duel_finished", `${quitter} a quitté le duel du risque. Vous gagnez ${coinReward} pièces.${transferNotice}`, { riskDuelId: id, winnerId, coinReward, cardTransfers, forfeited: true });
+      economy.notify(userId, "risk_duel_finished", cardTransfers.length
+        ? `Vous avez quitté le duel et votre carte « ${cardTransfers[0].title} » a été transférée au gagnant.`
+        : "Vous avez quitté le duel du risque.", { riskDuelId: id, winnerId, coinReward: 0, cardTransfers, forfeited: true });
       progression.grantXp(winnerId, XP_RISK_DUEL_WIN);
-      return { status: "completed", winnerId, forfeitedBy: userId, coinReward };
+      return { status: "completed", winnerId, forfeitedBy: userId, coinReward, cardTransfers };
     });
   }
 
@@ -131,6 +159,12 @@ export function createRiskDuel(db, economy, progression) {
       const duel = requireParticipant(userId, id);
       if (duel.status !== "selecting") throw new Error("La sélection de carte n’est pas ouverte pour ce duel du risque.");
       const card = cardSnapshot(assetId, userId);
+      if (duel.mode === RISK_DUEL_MODES.DEATHMATCH) {
+        const lockId = `risk-duel:${duel.id}`;
+        const lock = db.prepare(`UPDATE cards SET state = 'trade', lock_id = ?
+          WHERE asset_id = ? AND owner_id = ? AND state = 'owned'`).run(lockId, assetId, userId);
+        if (lock.changes !== 1) throw new Error("Cette carte n’est plus disponible pour le match à mort.");
+      }
       const column = duel.proposer_id === userId ? "proposer_card_json" : "recipient_card_json";
       db.prepare(`UPDATE risk_duels SET ${column} = ?, updated_at = ? WHERE id = ?`).run(JSON.stringify(card), new Date().toISOString(), id);
       const updated = db.prepare("SELECT * FROM risk_duels WHERE id = ?").get(id);
@@ -172,13 +206,17 @@ export function createRiskDuel(db, economy, progression) {
       const finished = newHp <= 0;
       if (finished) {
         const coinReward = randomInt(10, 21);
+        const cardTransfers = settleDuelCards(duel, attackerId, defenderId);
         db.prepare(`UPDATE risk_duels SET ${hpColumn} = ?, turn_index = ?, log_json = ?, status = 'completed',
-          winner_id = ?, coin_reward = ?, updated_at = ? WHERE id = ?`)
-          .run(newHp, duel.turn_index + 1, JSON.stringify(log), attackerId, coinReward, new Date().toISOString(), id);
+          winner_id = ?, coin_reward = ?, card_transfers_json = ?, updated_at = ? WHERE id = ?`)
+          .run(newHp, duel.turn_index + 1, JSON.stringify(log), attackerId, coinReward, JSON.stringify(cardTransfers), new Date().toISOString(), id);
         db.prepare("UPDATE users SET coins = coins + ? WHERE id = ?").run(coinReward, attackerId);
         const winnerName = db.prepare("SELECT username FROM users WHERE id = ?").get(attackerId).username;
-        economy.notify(attackerId, "risk_duel_finished", `Vous remportez le duel du risque et gagnez ${coinReward} pièces.`, { riskDuelId: id, winnerId: attackerId, coinReward });
-        economy.notify(defenderId, "risk_duel_finished", `${winnerName} remporte le duel du risque.`, { riskDuelId: id, winnerId: attackerId, coinReward: 0 });
+        const transferNotice = cardTransfers.length ? ` Vous récupérez aussi la carte « ${cardTransfers[0].title} ».` : "";
+        economy.notify(attackerId, "risk_duel_finished", `Vous remportez le duel du risque et gagnez ${coinReward} pièces.${transferNotice}`, { riskDuelId: id, winnerId: attackerId, coinReward, cardTransfers });
+        economy.notify(defenderId, "risk_duel_finished", cardTransfers.length
+          ? `${winnerName} remporte le duel : votre carte « ${cardTransfers[0].title} » lui est transférée.`
+          : `${winnerName} remporte le duel du risque.`, { riskDuelId: id, winnerId: attackerId, coinReward: 0, cardTransfers });
         progression.grantXp(attackerId, XP_RISK_DUEL_WIN);
         progression.grantXp(defenderId, XP_RISK_DUEL_LOSS);
       } else {

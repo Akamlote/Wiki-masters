@@ -7,6 +7,12 @@ import { createBattleQuestion } from "./battle-questions.js";
 import { getLiveQuizExtract, getLiveQuizLinks } from "../src/wikipedia.js";
 
 const TRADE_COUNTDOWN_MS = 5_000;
+const ONLINE_WINDOW_MS = 60_000;
+
+function isOnline(lastSeenAt) {
+  const timestamp = Date.parse(lastSeenAt || "");
+  return Number.isFinite(timestamp) && timestamp >= Date.now() - ONLINE_WINDOW_MS;
+}
 
 function parseIds(value) {
   let ids;
@@ -68,12 +74,21 @@ export function createSocial(db, economy, progression) {
 
   function listFriends(userId) {
     const friends = db.prepare(`
-      SELECT u.id, u.username, u.battle_points AS battlePoints
+      SELECT u.id, u.username, u.battle_points AS battlePoints, u.profile_json, u.last_seen_at
       FROM friend_requests f
       JOIN users u ON u.id = CASE WHEN f.requester_id = ? THEN f.recipient_id ELSE f.requester_id END
       WHERE f.status = 'accepted' AND (f.requester_id = ? OR f.recipient_id = ?)
       ORDER BY u.username COLLATE NOCASE
-    `).all(userId, userId, userId);
+    `).all(userId, userId, userId).map((friend) => {
+      const profile = JSON.parse(friend.profile_json);
+      return {
+        id: friend.id,
+        username: friend.username,
+        battlePoints: friend.battlePoints,
+        countryCode: profile.countryCode || "",
+        isOnline: isOnline(friend.last_seen_at),
+      };
+    });
     const incoming = db.prepare(`
       SELECT f.id, u.username AS from_username, f.created_at
       FROM friend_requests f JOIN users u ON u.id = f.requester_id
@@ -87,6 +102,43 @@ export function createSocial(db, economy, progression) {
       ORDER BY f.created_at DESC
     `).all(userId);
     return { friends, incoming, outgoing };
+  }
+
+  function requireFriendship(userId, friendId) {
+    if (!Number.isSafeInteger(friendId) || friendId <= 0 || friendId === userId) throw new Error("Choisissez un ami valide.");
+    const friendship = db.prepare(`SELECT id FROM friend_requests WHERE status = 'accepted'
+      AND ((requester_id = ? AND recipient_id = ?) OR (requester_id = ? AND recipient_id = ?))`)
+      .get(userId, friendId, friendId, userId);
+    if (!friendship) throw new Error("Le chat est réservé à vos amis acceptés.");
+  }
+
+  function listDirectMessages(userId, friendId) {
+    requireFriendship(userId, friendId);
+    db.prepare(`UPDATE direct_messages SET read_at = ?
+      WHERE sender_id = ? AND recipient_id = ? AND read_at IS NULL`)
+      .run(new Date().toISOString(), friendId, userId);
+    const rows = db.prepare(`SELECT message.id, message.sender_id AS senderId, sender.username AS senderName,
+        message.body, message.created_at AS createdAt
+      FROM (
+        SELECT id, sender_id, recipient_id, body, created_at
+        FROM direct_messages
+        WHERE (sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?)
+        ORDER BY id DESC LIMIT 100
+      ) message
+      JOIN users sender ON sender.id = message.sender_id
+      ORDER BY message.id`)
+      .all(userId, friendId, friendId, userId);
+    return { messages: rows.map((message) => ({ ...message, isMine: message.senderId === userId })) };
+  }
+
+  function sendDirectMessage(userId, friendId, value) {
+    requireFriendship(userId, friendId);
+    const body = typeof value === "string" ? value.trim() : "";
+    if (!body || body.length > 1000) throw new Error("Un message doit contenir entre 1 et 1 000 caractères.");
+    const createdAt = new Date().toISOString();
+    const result = db.prepare(`INSERT INTO direct_messages (sender_id, recipient_id, body, created_at)
+      VALUES (?, ?, ?, ?)`).run(userId, friendId, body, createdAt);
+    return { id: Number(result.lastInsertRowid), body, createdAt };
   }
 
   function addFriend(userId, usernameInput) {
@@ -130,7 +182,7 @@ export function createSocial(db, economy, progression) {
   function friendProfile(userId, friendId) {
     if (!Number.isSafeInteger(friendId) || friendId <= 0) throw new Error("Choisissez un ami valide.");
     const friend = db.prepare(`
-      SELECT u.id, u.username, u.profile_json, u.xp, u.battle_points
+      SELECT u.id, u.username, u.profile_json, u.xp, u.coins, u.battle_points, u.last_seen_at
       FROM users u
       WHERE u.id = ? AND EXISTS (
         SELECT 1 FROM friend_requests f
@@ -166,16 +218,18 @@ export function createSocial(db, economy, progression) {
       displayName: profile.displayName || friend.username,
       avatarId: profile.avatarId || "",
       avatarImage: profile.avatarImage || "",
+      countryCode: profile.countryCode || "",
+      isOnline: isOnline(friend.last_seen_at),
       featuredCardIds: Array.isArray(profile.featuredCardIds) ? profile.featuredCardIds : [],
       cards,
       level: levelFromXp(friend.xp || 0),
-      stats: { cardCount: cards.length, totalAttack: totals.attack, totalDefense: totals.defense, totalPower: totals.power, battlePoints: friend.battle_points || 0 },
+      stats: { cardCount: cards.length, totalAttack: totals.attack, totalDefense: totals.defense, totalPower: totals.power, coins: friend.coins, battlePoints: friend.battle_points || 0 },
     };
   }
 
   function friendLeaderboard(userId) {
     const members = db.prepare(`
-      SELECT u.id, u.username, u.battle_points AS battlePoints
+      SELECT u.id, u.username, u.coins, u.battle_points AS battlePoints, u.profile_json, u.last_seen_at
       FROM users u
       WHERE u.id = ? OR u.id IN (
         SELECT CASE WHEN f.requester_id = ? THEN f.recipient_id ELSE f.requester_id END
@@ -187,9 +241,12 @@ export function createSocial(db, economy, progression) {
       username: member.username,
       cardCount: 0,
       score: 0,
+      coins: member.coins,
       battlePoints: member.battlePoints || 0,
       topRarity: null,
       isYou: member.id === userId,
+      countryCode: JSON.parse(member.profile_json).countryCode || "",
+      isOnline: isOnline(member.last_seen_at),
     }]));
     const rarityRanks = new Map(RARITIES.map((rarity, index) => [rarity.id, index + 1]));
     const ownedCards = db.prepare(`
@@ -455,6 +512,12 @@ export function createSocial(db, economy, progression) {
         actionValid = Boolean(data.requestId && db.prepare(
           "SELECT 1 FROM friend_requests WHERE id = ? AND recipient_id = ? AND status = 'pending'",
         ).get(data.requestId, userId));
+      } else if (item.kind === "risk_duo_invite") {
+        const duel = data.riskDuoId && db.prepare(`SELECT accepted_json FROM risk_duo_duels
+          WHERE id = ? AND status = 'pending' AND proposer_id != ?
+            AND (teammate_id = ? OR opponent_one_id = ? OR opponent_two_id = ?)`)
+          .get(data.riskDuoId, userId, userId, userId, userId);
+        actionValid = Boolean(duel && !JSON.parse(duel.accepted_json).includes(userId));
       }
       return { ...item, data, unread: !item.read_at, actionValid };
     });
@@ -915,6 +978,7 @@ export function createSocial(db, economy, progression) {
 
   return {
     addFriend, answerBattle, cancelBattle, cancelTrade, createBattle, createTrade, forfeitBattle, friendCards, friendLeaderboard,
+    listDirectMessages, sendDirectMessage,
     friendProfile, listBattles, listFriends, listNotifications, listTrades, markAllNotificationsRead, markNotificationRead, respondBattle,
     respondFriend, respondTrade, selectBattleAttackCard, setBattleDeck, setTradeReady, settleActiveBattles, updateTradeItems,
   };

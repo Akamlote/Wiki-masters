@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { apiRequest } from "./api.js";
 import { getRarity } from "./rarity.js";
 import RarityStars from "./RarityStars.jsx";
 import { BrandMark, SparkleMark } from "./IconMarks.jsx";
 import { sortCollectionCards } from "./collection-sort.js";
+import { countryFlag, countryName } from "./countries.js";
 import "./economy.css";
 
 function TradeCard({ card, selected, disabled, onClick, label }) {
@@ -69,10 +70,19 @@ export default function SocialPage({ cards, mode = "trades", onError, onNotice, 
   const [trades, setTrades] = useState([]);
   const [username, setUsername] = useState("");
   const [friendId, setFriendId] = useState("");
+  const [chatFriendId, setChatFriendId] = useState(null);
+  const [chatMessages, setChatMessages] = useState([]);
+  const [chatDraft, setChatDraft] = useState("");
+  const [sendingMessage, setSendingMessage] = useState(false);
   const [activeTradeId, setActiveTradeId] = useState("");
   const [busyId, setBusyId] = useState("");
   const [localNow, setLocalNow] = useState(Date.now());
   const [serverTimeOffset, setServerTimeOffset] = useState(0);
+  const chatEndRef = useRef(null);
+  const chatAutoScrollRef = useRef(true);
+  const lastChatMessageIdRef = useRef(null);
+  const chatErrorShown = useRef(false);
+  const chatFriend = friendState.friends.find((friend) => friend.id === chatFriendId) || null;
   const activeTrade = trades.find((trade) => trade.id === activeTradeId && trade.isNegotiating) || null;
   const refresh = useCallback(async () => {
     const [friendResult, tradeResult] = await Promise.all([apiRequest("/friends"), apiRequest("/trades")]);
@@ -119,6 +129,47 @@ export default function SocialPage({ cards, mode = "trades", onError, onNotice, 
     };
   }, [onAccountRefresh, onError]);
 
+  useEffect(() => {
+    if (mode !== "friends" || !chatFriendId) {
+      setChatMessages([]);
+      return undefined;
+    }
+    let cancelled = false;
+    let syncing = false;
+    async function syncMessages() {
+      if (syncing || document.visibilityState !== "visible") return;
+      syncing = true;
+      try {
+        const result = await apiRequest(`/friends/${chatFriendId}/messages`);
+        if (!cancelled) {
+          setChatMessages(result.messages);
+          chatErrorShown.current = false;
+        }
+      } catch (error) {
+        if (!cancelled && !chatErrorShown.current) {
+          onError(error.message);
+          chatErrorShown.current = true;
+        }
+      } finally {
+        syncing = false;
+      }
+    }
+    syncMessages();
+    const interval = window.setInterval(syncMessages, 1800);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [chatFriendId, mode, onError]);
+
+  useEffect(() => {
+    const lastId = chatMessages.at(-1)?.id ?? null;
+    if (chatAutoScrollRef.current && lastId !== lastChatMessageIdRef.current) {
+      chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    }
+    lastChatMessageIdRef.current = lastId;
+  }, [chatMessages]);
+
   async function addFriend(event) {
     event.preventDefault();
     setBusyId("friend");
@@ -145,6 +196,24 @@ export default function SocialPage({ cards, mode = "trades", onError, onNotice, 
       onError(requestError.message);
     } finally {
       setBusyId("");
+    }
+  }
+
+  async function sendMessage(event) {
+    event.preventDefault();
+    const body = chatDraft.trim();
+    if (!chatFriend || !body || sendingMessage) return;
+    setSendingMessage(true);
+    chatAutoScrollRef.current = true;
+    try {
+      await apiRequest(`/friends/${chatFriend.id}/messages`, { method: "POST", body: { body } });
+      setChatDraft("");
+      const result = await apiRequest(`/friends/${chatFriend.id}/messages`);
+      setChatMessages(result.messages);
+    } catch (error) {
+      onError(error.message);
+    } finally {
+      setSendingMessage(false);
     }
   }
 
@@ -241,7 +310,23 @@ export default function SocialPage({ cards, mode = "trades", onError, onNotice, 
 
       {mode === "friends" && <section className="social-subsection">
         <div className="social-section-heading"><div><p className="eyebrow">VOTRE CERCLE</p><h2>Mes amis <span>{friendState.friends.length}</span></h2></div></div>
-        {friendState.friends.length ? <div className="friend-chips">{friendState.friends.map((friend) => <button className="friend-chip friend-profile-link" key={friend.id} onClick={() => onOpenFriend(friend)} type="button"><i><SparkleMark /></i> {friend.username}<small>{friend.battlePoints} pts Battle</small><span>Voir le profil ↗</span></button>)}</div> : <p className="empty-filter">Envoyez une invitation par pseudo pour commencer à échanger.</p>}
+        {friendState.friends.length ? <div className="friend-chips">{friendState.friends.map((friend) => <article className="friend-chip friend-chat-friend" key={friend.id}>
+          <button className="friend-chat-profile" onClick={() => onOpenFriend(friend)} type="button"><i><SparkleMark /></i><span className="friend-chat-name">{friend.username}{friend.isOnline && <span className="friend-online-label"><i />En ligne</span>}{friend.countryCode && <span aria-label={countryName(friend.countryCode)} className="guild-country-flag" title={countryName(friend.countryCode)}>{countryFlag(friend.countryCode)}</span>}<small>{friend.battlePoints} pts Battle</small><span>Voir le profil ↗</span></span></button>
+          <button aria-pressed={chatFriendId === friend.id} className="friend-chat-action" onClick={() => { setChatFriendId(friend.id); setChatMessages([]); }} type="button">Message</button>
+        </article>)}</div> : <p className="empty-filter">Envoyez une invitation par pseudo pour commencer à échanger.</p>}
+      </section>}
+
+      {mode === "friends" && chatFriend && <section className="friend-chat-panel" aria-label={`Conversation avec ${chatFriend.username}`}>
+        <header><div><p className="eyebrow">MESSAGERIE PRIVÉE</p><h2>Conversation avec {chatFriend.username} {chatFriend.countryCode && <span aria-label={countryName(chatFriend.countryCode)} title={countryName(chatFriend.countryCode)}>{countryFlag(chatFriend.countryCode)}</span>}</h2><small>{chatFriend.isOnline ? "En ligne" : "Messages visibles uniquement par vous deux"}</small></div><button className="text-button" onClick={() => { setChatFriendId(null); setChatMessages([]); }} type="button">Fermer</button></header>
+        <ol className="friend-chat-messages" aria-live="polite" onScroll={(event) => {
+          const element = event.currentTarget;
+          chatAutoScrollRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 80;
+        }}>
+          {chatMessages.map((message) => <li className={message.isMine ? "friend-chat-message friend-chat-message-mine" : "friend-chat-message"} key={message.id}><div><strong>{message.isMine ? "Vous" : message.senderName}</strong><time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" })}</time></div><p>{message.body}</p></li>)}
+          {!chatMessages.length && <li className="friend-chat-empty">Aucun message. Lancez la conversation !</li>}
+          <li aria-hidden="true" ref={chatEndRef} />
+        </ol>
+        <form className="friend-chat-compose" onSubmit={sendMessage}><textarea aria-label={`Votre message pour ${chatFriend.username}`} maxLength={1000} onChange={(event) => setChatDraft(event.target.value)} placeholder="Écrire un message…" rows={2} value={chatDraft} /><button className="primary-button" disabled={sendingMessage || !chatDraft.trim()} type="submit">{sendingMessage ? "Envoi…" : "Envoyer"}</button></form>
       </section>}
 
       {mode === "trades" && <form className="trade-form modern-invite-form" onSubmit={createInvitation}>

@@ -22,8 +22,9 @@ import { sortCollectionCards } from "./collection-sort.js";
 import { getAuctionTerms } from "./auction-policy.js";
 import { sortAuctions } from "./auction-sort.js";
 import { levelProgress } from "./progression.js";
-import { RISK_DUEL_DAMAGE_OPTIONS, RISK_DUEL_SUCCESS_RATES } from "./risk-duel.js";
+import { RISK_DUEL_DAMAGE_OPTIONS, RISK_DUEL_MODES, RISK_DUEL_SUCCESS_RATES } from "./risk-duel.js";
 import { BATTLE_PASS, COIN_PACKS, formatShopPrice, totalCoinsForPack } from "./shop-config.js";
+import { COUNTRY_OPTIONS, countryFlag, countryName } from "./countries.js";
 
 // Visual-only constants for the casino-style risk-duel wheel: the spin always lands on the
 // server-authoritative roll (1-100), these only control how the spin looks and feels.
@@ -55,6 +56,15 @@ function CollectionSortControl({ value, onChange, label = "Trier la collection" 
   </select></label>;
 }
 
+async function chooseCountry(countryCode) {
+  setSavingCountry(true);
+  try {
+    await onSaveCountry(countryCode);
+  } finally {
+    setSavingCountry(false);
+  }
+}
+
 const NAV_ICON_PATHS = {
   packs: <><rect height="12" rx="1.2" width="16" x="4" y="8" /><path d="M4 8h16M12 8v12M12 8c-1.2-3-5-3-5-.5S9.5 8 12 8Zm0 0c1.2-3 5-3 5-.5S14.5 8 12 8Z" /></>,
   collection: <><path d="M4 5.5C4 4.7 4.7 4 5.5 4H11v16H5.5A1.5 1.5 0 0 1 4 18.5v-13Z" /><path d="M20 5.5c0-.8-.7-1.5-1.5-1.5H13v16h5.5a1.5 1.5 0 0 0 1.5-1.5v-13Z" /></>,
@@ -83,7 +93,7 @@ const SPIN_SPEED_PREFERENCE_KEY = "wiki-wonders.double-speed.v1";
 const ROULETTE_HISTORY_KEY = "wiki-wonders.roulette-history.v1";
 const SEEN_POPUP_IDS_KEY = "wiki-wonders.seen-popups.v1";
 const SEEN_POPUP_IDS_LIMIT = 500;
-const ACTIONABLE_NOTIFICATION_KINDS = new Set(["friend_request", "trade_offer", "battle_invite", "risk_duel_invite"]);
+const ACTIONABLE_NOTIFICATION_KINDS = new Set(["friend_request", "trade_offer", "battle_invite", "risk_duel_invite", "risk_duo_invite"]);
 
 function loadSeenPopupIds(email) {
   try {
@@ -773,14 +783,14 @@ function NotificationsPage({ onError, onNotice, onAccountRefresh, onNavigate, on
     try {
       if (notification.kind.startsWith("trade_")) onNavigate("trades");
       else if (notification.kind.startsWith("friend_")) onNavigate("friends");
-      else if (notification.kind.startsWith("risk_duel_")) onNavigate("risk-duel");
+      else if (notification.kind.startsWith("risk_duel_") || notification.kind.startsWith("risk_duo_")) onNavigate("risk-duel");
       else if (notification.kind.startsWith("battle_")) onNavigate("battle");
     } catch (error) { onError(error.message); }
   }
   return (
     <section className={`economy-page${compact ? " notification-popover" : ""}`} aria-label={compact ? "Notifications récentes" : undefined} role={compact ? "dialog" : undefined}>
       <div className="economy-heading"><div><p className="eyebrow">SUIVI DU COMPTE</p><h1>Notifications</h1><p>Enchères, mises remboursées, demandes d’amitié et échanges.</p></div><div className="notification-heading-actions">{notifications.some((notification) => notification.unread) && <button className="text-button notification-mark-all" disabled={markingAllRead} onClick={markAllRead} type="button">{markingAllRead ? "Mise à jour…" : "Tout marquer comme lu"}</button>}{compact && <button aria-label="Fermer les notifications" className="notification-popover-close" onClick={onClose} type="button">×</button>}</div></div>
-      {notifications.length ? <div className="notification-list">{notifications.map((notification) => <article className={`notification-row${notification.unread ? " notification-unread" : ""}`} key={notification.id}><span><SparkleMark /></span><div><p>{notification.message}</p><small>{new Date(notification.created_at).toLocaleString("fr-FR")}</small></div>{(notification.kind.startsWith("trade_") || notification.kind.startsWith("friend_") || notification.kind.startsWith("battle_") || notification.kind.startsWith("risk_duel_")) && <button className="text-button notification-open-link" onClick={() => openNotification(notification)} type="button">Ouvrir ↗</button>}{notification.unread && <button className="text-button" onClick={() => markRead(notification)} type="button">Marquer comme lu</button>}</article>)}</div> : <p className="empty-filter">Aucune notification pour le moment.</p>}
+      {notifications.length ? <div className="notification-list">{notifications.map((notification) => <article className={`notification-row${notification.unread ? " notification-unread" : ""}`} key={notification.id}><span><SparkleMark /></span><div><p>{notification.message}</p><small>{new Date(notification.created_at).toLocaleString("fr-FR")}</small></div>{(notification.kind.startsWith("trade_") || notification.kind.startsWith("friend_") || notification.kind.startsWith("battle_") || notification.kind.startsWith("risk_duel_") || notification.kind.startsWith("risk_duo_")) && <button className="text-button notification-open-link" onClick={() => openNotification(notification)} type="button">Ouvrir ↗</button>}{notification.unread && <button className="text-button" onClick={() => markRead(notification)} type="button">Marquer comme lu</button>}</article>)}</div> : <p className="empty-filter">Aucune notification pour le moment.</p>}
     </section>
   );
 }
@@ -814,7 +824,7 @@ function GuildPage({ onError, onOpenMember }) {
       <div className="economy-heading">
         <div><p className="eyebrow">VOTRE CERCLE DE JOUEURS</p><h1>Guilde & classement</h1><p>Comparez la valeur de vos collections avec vos amis. Ajoutez des amis pour agrandir votre classement privé.</p></div>
       </div>
-      <div className="guild-score-note"><span aria-hidden="true">01</span><p><strong>Classement de collection</strong><br />Le score dépend de la rareté des cartes disponibles. Les points Battle cumulés sont affichés séparément. Sélectionnez un joueur pour voir son profil et sa vitrine.</p></div>
+      <div className="guild-score-note"><span aria-hidden="true">01</span><p><strong>Classement de collection</strong><br />Le score dépend de la rareté des cartes disponibles. Les points Battle et les pièces sont affichés séparément. Sélectionnez un joueur pour voir son profil et sa vitrine.</p></div>
       {loading ? <p className="empty-filter" role="status">Chargement du classement…</p> : (
         <ol className="guild-leaderboard">
           {members.map((member, index) => (
@@ -822,9 +832,10 @@ function GuildPage({ onError, onOpenMember }) {
               <button aria-label={`Voir le profil de ${member.username}`} className="guild-member-link" onClick={() => onOpenMember(member)} type="button">
               <span className={`guild-rank${index < 3 ? ` guild-rank-${index + 1}` : ""}`}>{String(index + 1).padStart(2, "0")}</span>
               <span className="guild-avatar" aria-hidden="true">{member.username.slice(0, 1).toUpperCase()}</span>
-              <span className="guild-member-name"><strong>{member.username}{member.isYou ? " · Vous" : ""}</strong><small>{member.topRarity ? `Meilleure rareté · ${getRarity(member.topRarity).label}` : "Aucune carte disponible"}</small></span>
+              <span className="guild-member-name"><span className="guild-member-identity"><strong>{member.username}{member.isYou ? " · Vous" : ""}</strong>{member.isOnline && <i aria-label="En ligne" className="guild-online-indicator" title="En ligne" />}{member.countryCode && <span aria-label={countryName(member.countryCode)} className="guild-country-flag" title={countryName(member.countryCode)}>{countryFlag(member.countryCode)}</span>}</span><small>{member.topRarity ? `Meilleure rareté · ${getRarity(member.topRarity).label}` : "Aucune carte disponible"}</small></span>
               <div className="guild-stat"><strong>{member.cardCount}</strong><small>CARTES</small></div>
               <div className="guild-stat guild-score"><strong>{member.score}</strong><small>SCORE</small></div>
+              <div className="guild-stat guild-coins"><strong>{member.coins.toLocaleString("fr-FR")}</strong><small>◉ PIÈCES</small></div>
               <div className="guild-stat guild-battle-points"><strong>{member.battlePoints}</strong><small>PTS BATTLE</small></div>
               </button>
             </li>
@@ -1186,6 +1197,8 @@ function BattlePage({ cards, onOpenCard, onError, onNotice, onNavigate, onAccoun
 
 function RiskDuelPage({ cards, onError, onNotice, onNavigate, onAccountRefresh }) {
   const availableCards = sortCollectionCards(cards.filter((card) => card.ownershipState === "owned" && card.assetId), "rarity-power");
+  const [duelMode, setDuelMode] = useState("solo");
+  const [duelRulesMode, setDuelRulesMode] = useState(RISK_DUEL_MODES.CLASSIC);
   const [friends, setFriends] = useState([]);
   const [incomingFriendRequests, setIncomingFriendRequests] = useState([]);
   const [friendListUnavailable, setFriendListUnavailable] = useState(false);
@@ -1224,6 +1237,8 @@ function RiskDuelPage({ cards, onError, onNotice, onNavigate, onAccountRefresh }
   const myHp = duel?.hitPoints?.[duel.myId] ?? 0;
   const opponentId = duel ? (isProposer ? duel.recipientId : duel.proposerId) : null;
   const opponentHp = opponentId ? duel?.hitPoints?.[opponentId] ?? 0 : 0;
+  const receivedCardTransfers = duel?.cardTransfers?.filter((transfer) => transfer.toPlayerId === duel.myId) || [];
+  const lostCardTransfers = duel?.cardTransfers?.filter((transfer) => transfer.fromPlayerId === duel.myId) || [];
   const isMyTurn = duel?.status === "active" && duel.attackerId === duel.myId;
   const attackerLabel = duel?.attackerId === duel?.proposerId ? "Joueur 1" : "Joueur 2";
   const successRate = RISK_DUEL_SUCCESS_RATES[percent] ?? 0;
@@ -1375,7 +1390,7 @@ function RiskDuelPage({ cards, onError, onNotice, onNavigate, onAccountRefresh }
     if (duel?.id) setDuelId(duel.id);
   }, [duel?.id]);
 
-  async function runAction(action, notice) {
+  async function runAction(action, notice, refreshAccount = false) {
     setBusy(true);
     const preAttackDuel = duel;
     try {
@@ -1390,6 +1405,7 @@ function RiskDuelPage({ cards, onError, onNotice, onNavigate, onAccountRefresh }
         }
       }
       await refresh();
+      if (refreshAccount) await onAccountRefresh();
       // The attack's success/failure text must stay hidden until the wheel visually lands —
       // otherwise the attacker learns the outcome before the animation finishes.
       const showNotice = () => {
@@ -1409,7 +1425,8 @@ function RiskDuelPage({ cards, onError, onNotice, onNavigate, onAccountRefresh }
 
   function chooseCard(assetId) {
     if (!duel || myCard) return;
-    runAction(() => apiRequest(`/risk-duels/${duel.id}/card`, { method: "POST", body: { assetId } }), "Carte choisie. En attente de votre adversaire.");
+    runAction(() => apiRequest(`/risk-duels/${duel.id}/card`, { method: "POST", body: { assetId } }),
+      "Carte choisie. En attente de votre adversaire.", duel.mode === RISK_DUEL_MODES.DEATHMATCH);
   }
 
   function attack() {
@@ -1420,19 +1437,27 @@ function RiskDuelPage({ cards, onError, onNotice, onNavigate, onAccountRefresh }
 
   function leaveDuel() {
     if (!duel) return;
-    if (!window.confirm("Quitter ce duel du risque ? Votre adversaire remportera la partie et des pièces.")) return;
+    const forfeitingMessage = duel.mode === RISK_DUEL_MODES.DEATHMATCH
+      ? "Quitter ce duel du risque ? Votre adversaire remportera la partie et des pièces, et récupérera votre carte si vous l’avez déjà choisie."
+      : "Quitter ce duel du risque ? Votre adversaire remportera la partie et des pièces.";
+    if (!window.confirm(forfeitingMessage)) return;
     runAction(() => apiRequest(`/risk-duels/${duel.id}/forfeit`, { method: "POST", body: {} }), "Vous avez quitté le duel du risque.");
   }
 
   return (
     <section className="battle-arena risk-arena">
       <header className="battle-arena-heading">
-        <div><p className="eyebrow">{duel?.status === "active" ? "DUEL EN COURS" : "MINI-JEU PVP · RISQUE ET CHANCE"}</p><h1>Duel du risque</h1>{duel?.status !== "active" && <p>Choisissez une carte cosmétique, puis tentez des dégâts risqués pour faire tomber les PV adverses à zéro.</p>}</div>
+        <div><p className="eyebrow">{duelMode === "duo" ? "MODE ÉQUIPE · 2V2" : duel?.status === "active" ? "DUEL EN COURS" : "MINI-JEU PVP · RISQUE ET CHANCE"}</p><h1>Duel du risque</h1>{(duelMode === "duo" || duel?.status !== "active") && <p>{duelMode === "duo" ? "Jouez en équipe : quatre joueurs, une carte et des points de vie individuels, avec une cible choisie à chaque attaque." : "Choisissez une carte cosmétique, puis tentez des dégâts risqués pour faire tomber les PV adverses à zéro."}</p>}</div>
         <div className="battle-heading-actions">
           <span className="battle-live-badge"><i /> DUEL EN LIGNE</span>
-          {duel && ["selecting", "active"].includes(duel.status) && <button className="secondary-button battle-leave-button" disabled={busy} onClick={leaveDuel} type="button">Quitter le duel</button>}
+          {duelMode === "solo" && duel && ["selecting", "active"].includes(duel.status) && <button className="secondary-button battle-leave-button" disabled={busy} onClick={leaveDuel} type="button">Quitter le duel</button>}
         </div>
       </header>
+      <div className="risk-mode-tabs" role="group" aria-label="Choisir le mode de duel">
+        <button aria-pressed={duelMode === "solo"} onClick={() => setDuelMode("solo")} type="button">Classique · 1v1</button>
+        <button aria-pressed={duelMode === "duo"} onClick={() => setDuelMode("duo")} type="button">DUO · 2v2</button>
+      </div>
+      <div className={duelMode === "solo" ? "" : "risk-mode-panel-hidden"}>
       {duel?.status !== "active" && <div className="battle-rules-strip" aria-label="Règles du duel du risque">
         <span><b>01</b><strong>1 carte cosmétique par joueur</strong></span>
         <span><b>02</b><strong>100 % de PV chacun au départ</strong></span>
@@ -1442,21 +1467,22 @@ function RiskDuelPage({ cards, onError, onNotice, onNavigate, onAccountRefresh }
       {duel?.status !== "active" && !availableCards.length && <p className="battle-setup-note">Il vous faut au moins une carte disponible pour rejoindre un duel du risque.</p>}
       {duel?.status !== "active" && <section className="battle-challenge-panel">
         <div><span className="battle-panel-icon"><NavIcon name="dice" /></span><div><p className="eyebrow">LANCER UN DUEL</p><h2>Défiez un ami</h2><small>Une invitation lui sera envoyée dans ses notifications.</small></div></div>
-        <div className="battle-challenge-actions"><select aria-label="Choisir un ami à défier" disabled={!friendsLoaded || !friends.length} onChange={(event) => setFriendId(event.target.value)} value={friendId}><option value="">{friendsLoaded ? "Choisir un ami…" : "Chargement des amis…"}</option>{friends.map((friend) => <option key={friend.id} value={friend.id}>{friend.username}</option>)}</select><button className="primary-button" disabled={busy || !friendId || !availableCards.length} onClick={() => runAction(() => apiRequest("/risk-duels", { method: "POST", body: { friendId: Number(friendId) } }), "Invitation de duel du risque envoyée.")} type="button">Envoyer le défi <span>↗</span></button></div>
+        <div className="battle-challenge-actions"><select aria-label="Choisir un ami à défier" disabled={!friendsLoaded || !friends.length} onChange={(event) => setFriendId(event.target.value)} value={friendId}><option value="">{friendsLoaded ? "Choisir un ami…" : "Chargement des amis…"}</option>{friends.map((friend) => <option key={friend.id} value={friend.id}>{friend.username}</option>)}</select><select aria-label="Règles du duel" onChange={(event) => setDuelRulesMode(event.target.value)} value={duelRulesMode}><option value={RISK_DUEL_MODES.CLASSIC}>Classique · cartes conservées</option><option value={RISK_DUEL_MODES.DEATHMATCH}>Match à mort · carte transférée</option></select><button className="primary-button" disabled={busy || !friendId || !availableCards.length} onClick={() => runAction(() => apiRequest("/risk-duels", { method: "POST", body: { friendId: Number(friendId), mode: duelRulesMode } }), "Invitation de duel du risque envoyée.")} type="button">Envoyer le défi <span>↗</span></button></div>
       </section>}
       {duel?.status !== "active" && friendsLoaded && !friends.length && <div className="battle-friends-empty" role="status">
         <p>{friendListUnavailable ? "La liste d’amis est momentanément inaccessible." : incomingFriendRequests.length ? `${incomingFriendRequests.length} demande${incomingFriendRequests.length > 1 ? "s" : ""} d’amitié en attente : acceptez-la avant de pouvoir lancer un duel.` : "Seuls les amis dont la demande a été acceptée peuvent être défiés."}</p>
         <button className="text-button" onClick={() => onNavigate("friends")} type="button">{incomingFriendRequests.length ? "Accepter une demande" : "Gérer mes amis"} <span aria-hidden="true">↗</span></button>
       </div>}
       {!duel && <div className="battle-empty-state"><span className="battle-empty-mark"><NavIcon name="dice" /></span><h2>L’arène du risque vous attend.</h2><p>Défiez un ami dans la liste ci-dessus. Il recevra une invitation à accepter avant le choix des cartes.</p></div>}
-      {duel?.status === "pending" && <section className="battle-invitation-card"><span className="battle-invitation-mark"><NavIcon name="dice" /></span><div><p className="eyebrow">INVITATION DE DUEL DU RISQUE</p><h2>{duel.isIncoming ? `${duel.proposer} vous défie !` : `Défi envoyé à ${duel.recipient}`}</h2><p>{duel.isIncoming ? "Acceptez pour rejoindre l’arène et choisir votre carte." : "En attente de la réponse de votre ami."}</p></div><div className="battle-invitation-actions">{duel.isIncoming ? <><button className="primary-button" disabled={busy || !availableCards.length} onClick={() => runAction(() => apiRequest(`/risk-duels/${duel.id}/accept`, { method: "POST", body: {} }), "Défi accepté. Choisissez votre carte.")} type="button">Accepter le duel</button><button className="secondary-button" disabled={busy} onClick={() => runAction(() => apiRequest(`/risk-duels/${duel.id}/decline`, { method: "POST", body: {} }), "Invitation refusée.")} type="button">Refuser</button></> : <button className="secondary-button" disabled={busy} onClick={() => runAction(() => apiRequest(`/risk-duels/${duel.id}/cancel`, { method: "POST", body: {} }), "Invitation de duel du risque annulée.")} type="button">Annuler le défi</button>}</div></section>}
+      {duel?.status === "pending" && <section className="battle-invitation-card"><span className="battle-invitation-mark"><NavIcon name="dice" /></span><div><p className="eyebrow">INVITATION DE DUEL DU RISQUE</p><h2>{duel.isIncoming ? `${duel.proposer} vous défie !` : `Défi envoyé à ${duel.recipient}`}</h2><span className={`risk-mode-pill${duel.mode === RISK_DUEL_MODES.DEATHMATCH ? " risk-mode-pill-deathmatch" : ""}`}>{duel.mode === RISK_DUEL_MODES.DEATHMATCH ? "MATCH À MORT" : "DUEL CLASSIQUE"}</span><p>{duel.mode === RISK_DUEL_MODES.DEATHMATCH ? "En cas de défaite, votre carte choisie sera transférée au gagnant." : "Les cartes sont conservées, quel que soit le résultat."} {duel.isIncoming ? "Acceptez pour rejoindre l’arène et choisir votre carte." : "En attente de la réponse de votre ami."}</p></div><div className="battle-invitation-actions">{duel.isIncoming ? <><button className="primary-button" disabled={busy || !availableCards.length} onClick={() => runAction(() => apiRequest(`/risk-duels/${duel.id}/accept`, { method: "POST", body: {} }), "Défi accepté. Choisissez votre carte.")} type="button">Accepter le duel</button><button className="secondary-button" disabled={busy} onClick={() => runAction(() => apiRequest(`/risk-duels/${duel.id}/decline`, { method: "POST", body: {} }), "Invitation refusée.")} type="button">Refuser</button></> : <button className="secondary-button" disabled={busy} onClick={() => runAction(() => apiRequest(`/risk-duels/${duel.id}/cancel`, { method: "POST", body: {} }), "Invitation de duel du risque annulée.")} type="button">Annuler le défi</button>}</div></section>}
       {duel?.status === "selecting" && <section className="battle-deck-builder">
-        <div className="battle-section-heading"><div><p className="eyebrow">CHOISISSEZ VOTRE CARTE</p><h2>Une carte purement cosmétique</h2><p>Toutes les cartes offrent exactement les mêmes chances et les mêmes dégâts : seule l’apparence change.</p></div></div>
+        <div className="battle-section-heading"><div><p className="eyebrow">CHOISISSEZ VOTRE CARTE</p><h2>Une carte purement cosmétique</h2><p>Toutes les cartes offrent exactement les mêmes chances et les mêmes dégâts : seule l’apparence change.</p>{duel.mode === RISK_DUEL_MODES.DEATHMATCH && <p className="risk-mode-notice">Match à mort : votre carte sera verrouillée pendant la partie et transférée à l’adversaire si vous perdez.</p>}</div></div>
         {myCard ? <p className="battle-waiting-note"><span className="spinner" /> Carte verrouillée · en attente de la sélection adverse…</p> : <div className="battle-deck-picker">{availableCards.map((card) => <button className={`battle-deck-option rarity-${getRarity(card.rarity).id}`} disabled={busy} key={card.assetId} onClick={() => chooseCard(card.assetId)} type="button">
           <span className="battle-deck-option-art">{card.imageUrl ? <img alt="" src={card.imageUrl} /> : <span>Image indisponible</span>}<b>{getRarity(card.rarity).label}</b></span><strong>{card.title}</strong><small>Carte cosmétique · aucun bonus</small>
         </button>)}</div>}
       </section>}
       {(duel?.status === "active" || duel?.status === "completed") && <section className={`battle-match${duel.status === "completed" ? " battle-match-complete" : ""}${duel.status === "active" ? " battle-match-active" : ""}`}>
+        <p className="risk-duel-mode-line"><span className={`risk-mode-pill${duel.mode === RISK_DUEL_MODES.DEATHMATCH ? " risk-mode-pill-deathmatch" : ""}`}>{duel.mode === RISK_DUEL_MODES.DEATHMATCH ? "MATCH À MORT" : "DUEL CLASSIQUE"}</span>{duel.mode === RISK_DUEL_MODES.DEATHMATCH ? "La carte du perdant est transférée au gagnant." : "Les cartes restent à leurs propriétaires."}</p>
         <div className="battle-player-bars">
           {[{ name: isProposer ? duel.proposer : duel.recipient, id: duel.myId, hp: myHp, yours: true }, { name: isProposer ? duel.recipient : duel.proposer, id: opponentId, hp: opponentHp, yours: false }].map((player) => <div className={`battle-player-hp${player.yours ? " battle-player-yours" : ""}${damageFlash?.playerId === player.id ? " battle-player-hp-hit" : ""}`} key={player.name}>
             {damageFlash?.playerId === player.id && <span className="battle-damage-float" key={damageFlash.id}>−{damageFlash.damage} PV</span>}
@@ -1509,10 +1535,178 @@ function RiskDuelPage({ cards, onError, onNotice, onNavigate, onAccountRefresh }
             </div>
           </div>
         </div>}
-        {duel.status === "completed" && <div className="battle-result-banner"><span className="battle-result-icon"><SparkleMark /></span><p className="eyebrow">LE DUEL EST FINI</p><h2>{duel.forfeitedBy ? duel.forfeitedBy === duel.myId ? "Duel quitté" : "Victoire par abandon" : duel.winnerId === duel.myId ? "Victoire !" : "Défaite"}</h2><p>{duel.forfeitedBy ? duel.forfeitedBy === duel.myId ? "Votre adversaire remporte la partie." : `Vous remportez ${duel.coinReward || 0} pièces.` : duel.winnerId === duel.myId ? `Vous avez remporté ${duel.coinReward || 0} pièces.` : `${duel.winnerId === duel.proposerId ? duel.proposer : duel.recipient} a remporté ${duel.coinReward || 0} pièces.`}</p></div>}
+        {duel.status === "completed" && <div className="battle-result-banner"><span className="battle-result-icon"><SparkleMark /></span><p className="eyebrow">LE DUEL EST FINI</p><h2>{duel.forfeitedBy ? duel.forfeitedBy === duel.myId ? "Duel quitté" : "Victoire par abandon" : duel.winnerId === duel.myId ? "Victoire !" : "Défaite"}</h2><p>{duel.forfeitedBy ? duel.forfeitedBy === duel.myId ? "Votre adversaire remporte la partie." : `Vous remportez ${duel.coinReward || 0} pièces.` : duel.winnerId === duel.myId ? `Vous avez remporté ${duel.coinReward || 0} pièces.` : `${duel.winnerId === duel.proposerId ? duel.proposer : duel.recipient} a remporté ${duel.coinReward || 0} pièces.`}{receivedCardTransfers.length ? ` Carte${receivedCardTransfers.length > 1 ? "s" : ""} récupérée${receivedCardTransfers.length > 1 ? "s" : ""} : ${receivedCardTransfers.map((transfer) => `« ${transfer.title} »`).join(", ")}.` : ""}{lostCardTransfers.length ? ` Votre carte « ${lostCardTransfers[0].title} » a été transférée au gagnant.` : ""}</p></div>}
         <details className="battle-history"><summary>Journal du duel · {duel.log.length} attaque{duel.log.length === 1 ? "" : "s"}</summary><ol>{duel.log.map((entry, index) => <li key={`${entry.at}-${index}`}><span className={entry.success ? "battle-log-correct" : "battle-log-wrong"}>{entry.success ? `−${entry.damage}% PV` : "RATÉ"}</span><span>Tentative à {entry.percent}%</span></li>)}</ol></details>
       </section>}
       {feedback && (!attackReveal || wheelLanded) && <div className={`battle-feedback-screen battle-feedback-${feedback.type}`} role={feedback.type === "error" ? "alert" : "status"}><span>{feedback.type === "error" ? "DUEL DU RISQUE · ATTENTION" : "DUEL DU RISQUE · MISE À JOUR"}</span><strong>{feedback.message}</strong></div>}
+      </div>
+      {duelMode === "duo" && <RiskDuoSection friends={friends} availableCards={availableCards} onError={onError} onNotice={onNotice} onAccountRefresh={onAccountRefresh} />}
+    </section>
+  );
+}
+
+function RiskDuoSection({ friends, availableCards, onError, onNotice, onAccountRefresh }) {
+  const [duos, setDuos] = useState([]);
+  const [duoId, setDuoId] = useState("");
+  const [teammateId, setTeammateId] = useState("");
+  const [opponentOneId, setOpponentOneId] = useState("");
+  const [opponentTwoId, setOpponentTwoId] = useState("");
+  const [duelRulesMode, setDuelRulesMode] = useState(RISK_DUEL_MODES.CLASSIC);
+  const [targetId, setTargetId] = useState("");
+  const [percent, setPercent] = useState(50);
+  const [busy, setBusy] = useState(false);
+  const pollErrorShown = useRef(false);
+  const refresh = useCallback(async () => {
+    const result = await apiRequest("/risk-duos");
+    setDuos(result.riskDuos);
+    setDuoId((current) => current && result.riskDuos.some((item) => item.id === current)
+      ? current
+      : result.riskDuos.find((item) => ["pending", "selecting", "active"].includes(item.status))?.id || result.riskDuos[0]?.id || "");
+    pollErrorShown.current = false;
+  }, []);
+  const activeDuo = duos.find((item) => item.id === duoId)
+    || duos.find((item) => ["pending", "selecting", "active"].includes(item.status))
+    || null;
+  const myPlayer = activeDuo?.players.find((player) => player.id === activeDuo.myId);
+  const receivedCardTransfers = activeDuo?.cardTransfers?.filter((transfer) => transfer.toPlayerId === activeDuo.myId) || [];
+  const lostCardTransfers = activeDuo?.cardTransfers?.filter((transfer) => transfer.fromPlayerId === activeDuo.myId) || [];
+  const opponents = activeDuo?.players.filter((player) => player.team !== myPlayer?.team && player.hp > 0) || [];
+  const currentTarget = opponents.some((player) => player.id === Number(targetId)) ? targetId : String(opponents[0]?.id || "");
+  const myTurn = activeDuo?.status === "active" && activeDuo.attackerId === activeDuo.myId;
+  const successRate = RISK_DUEL_SUCCESS_RATES[percent] || 0;
+
+  useEffect(() => {
+    let cancelled = false;
+    let syncing = false;
+    async function sync() {
+      if (syncing || document.visibilityState !== "visible") return;
+      syncing = true;
+      try {
+        await refresh();
+      } catch (error) {
+        if (!cancelled && !pollErrorShown.current) {
+          onError(error.message);
+          pollErrorShown.current = true;
+        }
+      } finally {
+        syncing = false;
+      }
+    }
+    sync();
+    const interval = window.setInterval(sync, 1800);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [onError, refresh]);
+
+  async function perform(action, message, refreshAccount = false) {
+    setBusy(true);
+    try {
+      const result = await action();
+      if (result?.duel?.id) setDuoId(result.duel.id);
+      await refresh();
+      if (refreshAccount) await onAccountRefresh();
+      if (message) onNotice(message);
+      return result;
+    } catch (error) {
+      onError(error.message);
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function invite(event) {
+    event.preventDefault();
+    const body = { teammateId: Number(teammateId), opponentIds: [Number(opponentOneId), Number(opponentTwoId)], mode: duelRulesMode };
+    const result = await perform(() => apiRequest("/risk-duos", { method: "POST", body }), "Invitation 2v2 envoyée à vos trois amis.");
+    if (result?.id) {
+      setDuoId(result.id);
+      setTeammateId("");
+      setOpponentOneId("");
+      setOpponentTwoId("");
+    }
+  }
+
+  function answer(accept) {
+    if (!activeDuo) return;
+    perform(() => apiRequest(`/risk-duos/${activeDuo.id}/${accept ? "accept" : "decline"}`, { method: "POST", body: {} }),
+      accept ? "Invitation acceptée." : "Invitation 2v2 refusée.");
+  }
+
+  function chooseCard(assetId) {
+    if (!activeDuo) return;
+    perform(() => apiRequest(`/risk-duos/${activeDuo.id}/card`, { method: "POST", body: { assetId } }),
+      "Carte verrouillée pour le duel 2v2.", activeDuo.mode === RISK_DUEL_MODES.DEATHMATCH);
+  }
+
+  function attack() {
+    if (!activeDuo) return;
+    perform(() => apiRequest(`/risk-duos/${activeDuo.id}/attack`, {
+      method: "POST",
+      body: { percent, targetId: Number(currentTarget) },
+    }), null, true).then((result) => {
+      if (result?.attack) onNotice(result.attack.success
+        ? `Attaque réussie : ${result.attack.damage}% de PV retirés à votre cible.`
+        : "Attaque ratée : aucun dégât infligé.");
+    });
+  }
+
+  function forfeit() {
+    if (!activeDuo) return;
+    const forfeitingMessage = activeDuo.mode === RISK_DUEL_MODES.DEATHMATCH
+      ? "Quitter ce duel 2v2 ? L’équipe adverse remportera la partie et récupérera les cartes déjà choisies par votre équipe."
+      : "Quitter ce duel 2v2 ? L’équipe adverse remportera la partie.";
+    if (!window.confirm(forfeitingMessage)) return;
+    perform(() => apiRequest(`/risk-duos/${activeDuo.id}/forfeit`, { method: "POST", body: {} }),
+      "Vous avez quitté le duel 2v2.", true);
+  }
+
+  const distinctSelections = new Set([teammateId, opponentOneId, opponentTwoId].filter(Boolean)).size === 3;
+  function friendOptions(excluded) {
+    return friends.filter((friend) => !excluded.includes(String(friend.id)));
+  }
+
+  return (
+    <section className="risk-duo-section">
+      <header className="risk-duo-heading"><div><p className="eyebrow">MODE ÉQUIPE</p><h2>Duel du risque · 2v2</h2><p>Formez une équipe avec un ami, défiez-en deux autres. Les quatre joueurs acceptent puis choisissent chacun une carte.</p></div><span className="risk-duo-badge">4 JOUEURS</span></header>
+      <form className="risk-duo-invite-form" onSubmit={invite}>
+        <label>Votre coéquipier<select onChange={(event) => setTeammateId(event.target.value)} value={teammateId}><option value="">Choisir un ami…</option>{friendOptions([opponentOneId, opponentTwoId]).map((friend) => <option key={friend.id} value={friend.id}>{friend.username}</option>)}</select></label>
+        <label>Adversaire 1<select onChange={(event) => setOpponentOneId(event.target.value)} value={opponentOneId}><option value="">Choisir un ami…</option>{friendOptions([teammateId, opponentTwoId]).map((friend) => <option key={friend.id} value={friend.id}>{friend.username}</option>)}</select></label>
+        <label>Adversaire 2<select onChange={(event) => setOpponentTwoId(event.target.value)} value={opponentTwoId}><option value="">Choisir un ami…</option>{friendOptions([teammateId, opponentOneId]).map((friend) => <option key={friend.id} value={friend.id}>{friend.username}</option>)}</select></label>
+        <label>Règles<select onChange={(event) => setDuelRulesMode(event.target.value)} value={duelRulesMode}><option value={RISK_DUEL_MODES.CLASSIC}>Classique · cartes conservées</option><option value={RISK_DUEL_MODES.DEATHMATCH}>Match à mort · cartes transférées</option></select></label>
+        <button className="primary-button" disabled={busy || !availableCards.length || friends.length < 3 || !distinctSelections} type="submit">Inviter les trois joueurs <span>↗</span></button>
+        <small>{friends.length < 3 ? "Il vous faut au moins trois amis acceptés pour lancer un 2v2." : duelRulesMode === RISK_DUEL_MODES.DEATHMATCH ? "En match à mort, les cartes choisies par les perdants sont transférées aux gagnants après la partie ou un abandon." : "En mode classique, chaque joueur conserve sa carte, même en cas de défaite."}</small>
+      </form>
+
+      {duos.length > 1 && <label className="risk-duo-picker">Vos duels 2v2<select onChange={(event) => setDuoId(event.target.value)} value={activeDuo?.id || ""}>{duos.map((item) => <option key={item.id} value={item.id}>{item.status === "pending" ? "En attente" : item.status === "selecting" ? "Choix des cartes" : item.status === "active" ? "En cours" : "Terminé"} · {item.players.filter((player) => player.id !== item.myId).map((player) => player.username).join(", ")}</option>)}</select></label>}
+      {!activeDuo && <p className="risk-duo-empty">Aucun duel 2v2 en attente ou en cours.</p>}
+
+      {activeDuo?.status === "pending" && <div className="risk-duo-status-card"><strong>Invitation 2v2 {activeDuo.isIncoming ? "reçue" : "envoyée"} · <span className={`risk-mode-pill${activeDuo.mode === RISK_DUEL_MODES.DEATHMATCH ? " risk-mode-pill-deathmatch" : ""}`}>{activeDuo.mode === RISK_DUEL_MODES.DEATHMATCH ? "MATCH À MORT" : "CLASSIQUE"}</span></strong><p className="risk-mode-notice">{activeDuo.mode === RISK_DUEL_MODES.DEATHMATCH ? "Les cartes choisies par l’équipe perdante seront transférées à l’équipe gagnante." : "Chaque joueur conserve sa carte, quel que soit le résultat."}</p><div className="risk-duo-player-list">{activeDuo.players.map((player) => <span key={player.id}>{player.username}<small>{player.id === activeDuo.proposerId ? "Organisateur" : player.accepted ? "A accepté" : "En attente"}</small></span>)}</div>{activeDuo.isIncoming && !myPlayer?.accepted ? <div className="risk-duo-actions"><button className="primary-button" disabled={busy || !availableCards.length} onClick={() => answer(true)} type="button">Accepter le 2v2</button><button className="secondary-button" disabled={busy} onClick={() => answer(false)} type="button">Refuser</button></div> : !activeDuo.isIncoming && <button className="secondary-button" disabled={busy} onClick={() => perform(() => apiRequest(`/risk-duos/${activeDuo.id}/cancel`, { method: "POST", body: {} }), "Invitation 2v2 annulée.")} type="button">Annuler l’invitation</button>}</div>}
+
+      {activeDuo?.status === "selecting" && <div className="risk-duo-status-card"><strong>Choisissez une carte cosmétique chacun · {activeDuo.mode === RISK_DUEL_MODES.DEATHMATCH ? "MATCH À MORT" : "CLASSIQUE"}</strong>{activeDuo.mode === RISK_DUEL_MODES.DEATHMATCH && <p className="risk-mode-notice">Les cartes choisies sont verrouillées. Celles de l’équipe perdante seront transférées à l’équipe gagnante.</p>}<div className="risk-duo-player-list">{activeDuo.players.map((player) => <span key={player.id}>{player.username}<small>{player.card ? "Carte choisie" : "Choix attendu"}</small></span>)}</div>{myPlayer?.card ? <p className="battle-waiting-note">Votre carte est verrouillée. En attente des autres joueurs…</p> : <div className="battle-deck-picker">{availableCards.map((card) => <button className={`battle-deck-option rarity-${getRarity(card.rarity).id}`} disabled={busy} key={card.assetId} onClick={() => chooseCard(card.assetId)} type="button"><span className="battle-deck-option-art">{card.imageUrl ? <img alt="" src={card.imageUrl} /> : <span>Image indisponible</span>}<b>{getRarity(card.rarity).label}</b></span><strong>{card.title}</strong><small>Carte cosmétique · aucun bonus</small></button>)}</div>}</div>}
+
+      {(activeDuo?.status === "active" || activeDuo?.status === "completed") && <div className="risk-duo-status-card">
+        <div className="risk-duo-team-grid">{["A", "B"].map((team) => <section className="risk-duo-team" key={team}><h3>Équipe {team} {myPlayer?.team === team && <small>VOTRE ÉQUIPE</small>}</h3>{activeDuo.players.filter((player) => player.team === team).map((player) => <article className={`risk-duo-player${player.hp <= 0 ? " risk-duo-player-out" : ""}${player.id === activeDuo.attackerId ? " risk-duo-player-turn" : ""}`} key={player.id}>
+          <div className="risk-duo-player-head"><strong>{player.username}{player.id === activeDuo.myId ? " · Vous" : ""}</strong><span>{player.hp > 0 ? `${player.hp}% PV` : "Éliminé"}</span></div>
+          <div className="battle-hp-track"><i style={{ width: `${Math.max(0, player.hp)}%` }} /></div>
+          {player.card && <div className="risk-duo-player-card"><i>{player.card.imageUrl ? <img alt="" src={player.card.imageUrl} /> : <BrandMark />}</i><span>{player.card.title}</span></div>}
+          {player.id === activeDuo.attackerId && <small>{player.id === activeDuo.myId ? "À VOUS D’ATTAQUER" : "Prochain joueur"}</small>}
+        </article>)}</section>)}</div>
+        {activeDuo.status === "active" && <section className="risk-duo-attack">
+          <h3>{myTurn ? "Choisissez votre cible et votre risque" : `Tour de ${activeDuo.players.find((player) => player.id === activeDuo.attackerId)?.username || "votre adversaire"}`}</h3>
+          {myTurn ? <>
+            <label>Cible<select onChange={(event) => setTargetId(event.target.value)} value={currentTarget}>{opponents.map((player) => <option key={player.id} value={player.id}>{player.username} · {player.hp}% PV</option>)}</select></label>
+            <div className="risk-percent-grid" role="group" aria-label="Pourcentage de dégâts tenté">{RISK_DUEL_DAMAGE_OPTIONS.map((option) => <button aria-pressed={percent === option} className={`risk-percent-option${percent === option ? " risk-percent-option-selected" : ""}`} disabled={busy} key={option} onClick={() => setPercent(option)} type="button">{option}%</button>)}</div>
+            <p className="risk-percent-summary">{percent}% de dégâts tentés · {successRate}% de réussite</p>
+            <button className="primary-button risk-attack-button" disabled={busy || !currentTarget} onClick={attack} type="button">{busy ? "Résolution…" : "ATTAQUER LA CIBLE"}</button>
+          </> : <p className="battle-waiting-note"><span className="spinner" /> Les joueurs jouent chacun leur tour ; les PV individuels sont mis à jour en direct.</p>}
+        </section>}
+        {activeDuo.status === "completed" && <p className="risk-duo-result" role="status">{activeDuo.winnerTeam === myPlayer?.team ? "Votre équipe a remporté" : "L’équipe adverse a remporté"} le 2v2{activeDuo.coinReward ? ` · ${activeDuo.coinReward} pièces pour chaque joueur gagnant` : ""}{activeDuo.forfeitedBy ? " par abandon." : "."}{receivedCardTransfers.length ? ` Carte${receivedCardTransfers.length > 1 ? "s" : ""} récupérée${receivedCardTransfers.length > 1 ? "s" : ""} : ${receivedCardTransfers.map((transfer) => `« ${transfer.title} »`).join(", ")}.` : ""}{lostCardTransfers.length ? ` Votre carte « ${lostCardTransfers[0].title} » a été transférée à l’équipe gagnante.` : ""}</p>}
+        {activeDuo.status === "active" && <details className="battle-history"><summary>Journal du 2v2 · {activeDuo.log.length} attaque{activeDuo.log.length === 1 ? "" : "s"}</summary><ol>{activeDuo.log.map((entry, index) => <li key={`${entry.at}-${index}`}><span className={entry.success ? "battle-log-correct" : "battle-log-wrong"}>{entry.success ? `−${entry.damage}% PV` : "RATÉ"}</span><span>{activeDuo.players.find((player) => player.id === entry.attackerId)?.username} → {activeDuo.players.find((player) => player.id === entry.defenderId)?.username}</span></li>)}</ol></details>}
+        {["selecting", "active"].includes(activeDuo.status) && <button className="secondary-button battle-leave-button" disabled={busy} onClick={forfeit} type="button">Quitter le 2v2</button>}
+      </div>}
     </section>
   );
 }
@@ -1991,9 +2185,10 @@ function ProfilePage({ mode = "showcase", profile, cards, featuredIds, summaryLo
   );
 }
 
-function SettingsPage({ profile, onSaveTheme, onSaveAvatar }) {
+function SettingsPage({ profile, onSaveTheme, onSaveAvatar, onSaveCountry }) {
   const [savingTheme, setSavingTheme] = useState(false);
   const [savingAvatar, setSavingAvatar] = useState(false);
+  const [savingCountry, setSavingCountry] = useState(false);
   const [photoError, setPhotoError] = useState("");
   const themeId = THEMES.some((theme) => theme.id === profile.theme) ? profile.theme : DEFAULT_THEME_ID;
 
@@ -2030,6 +2225,14 @@ function SettingsPage({ profile, onSaveTheme, onSaveAvatar }) {
           {THEMES.map((theme) => <button aria-pressed={themeId === theme.id} className={`theme-option${themeId === theme.id ? " theme-option-active" : ""}`} disabled={savingTheme} key={theme.id} onClick={() => chooseTheme(theme.id)} style={{ "--swatch": theme.color, "--swatch-deep": theme.deep }} type="button"><span className="theme-preview" aria-hidden="true"><i /><i /><i /></span><span>{theme.name}</span>{themeId === theme.id && <b aria-hidden="true">✓</b>}</button>)}
         </div>
       </section>
+      <section className="settings-panel settings-country-panel">
+        <div><p className="eyebrow">VISIBILITÉ ENTRE AMIS</p><h2>Mon pays</h2><p>Choisissez vous-même le drapeau affiché à vos amis dans le classement. Aucun pays n’est déduit de votre adresse IP.</p></div>
+        <label htmlFor="settings-country">Pays affiché</label>
+        <select disabled={savingCountry} id="settings-country" onChange={(event) => chooseCountry(event.target.value)} value={profile.countryCode || ""}>
+          <option value="">Ne pas afficher</option>
+          {COUNTRY_OPTIONS.map(({ code, name }) => <option key={code} value={code}>{countryFlag(code)} {name}</option>)}
+        </select>
+      </section>
       <section className="settings-panel settings-photo-panel">
         <div className="theme-picker-heading"><div><p className="eyebrow">COMPTE</p><h2>Photo de profil</h2><p>Importez une image JPG, PNG ou WebP. Elle sera recadrée et compressée sur votre appareil.</p></div><AvatarBadge avatarId={profile.avatarId} avatarImage={profile.avatarImage} fallback={profile.displayName} /></div>
         <input accept="image/jpeg,image/png,image/webp" className="settings-photo-input" disabled={savingAvatar} id="settings-photo" onChange={choosePhoto} type="file" />
@@ -2064,7 +2267,7 @@ function FriendProfilePage({ friend, onBack, onError, onOpenCard }) {
     <button className="text-button friend-profile-back" onClick={onBack} type="button">← Retour aux amis</button>
     <div className="profile-hero friend-profile-hero">
     <AvatarBadge avatarId={profile.avatarId} avatarImage={profile.avatarImage} fallback={profile.displayName || profile.username} />
-      <div className="profile-identity"><p className="eyebrow">PROFIL D’UN AMI</p><h1>{profile.displayName}</h1><p>@{profile.username} <span>·</span> {profile.cards.length} carte{profile.cards.length > 1 ? "s" : ""} dans sa collection <span>·</span> {profile.stats.battlePoints} points Battle</p></div>
+      <div className="profile-identity"><p className="eyebrow">PROFIL D’UN AMI</p><h1>{profile.displayName}</h1><p>{profile.countryCode && <><span aria-label={countryName(profile.countryCode)} title={countryName(profile.countryCode)}>{countryFlag(profile.countryCode)}</span> </>}@{profile.username} {profile.isOnline && <span className="friend-online-label"><i />En ligne</span>} <span>·</span> {profile.cards.length} carte{profile.cards.length > 1 ? "s" : ""} dans sa collection <span>·</span> {profile.stats.battlePoints} points Battle</p></div>
     </div>
     {profile.level != null && profile.stats && <PlayerStatsPanel
       level={profile.level}
@@ -2073,6 +2276,7 @@ function FriendProfilePage({ friend, onBack, onError, onOpenCard }) {
       totalAttack={profile.stats.totalAttack}
       totalDefense={profile.stats.totalDefense}
       totalPower={profile.stats.totalPower}
+      coins={profile.stats.coins}
       battlePoints={profile.stats.battlePoints}
     />}
     <div className="profile-showcase-heading friend-showcase-heading"><div><p className="eyebrow">SÉLECTIONNÉES PAR {profile.username.toUpperCase()}</p><h2>Sa vitrine</h2></div></div>
@@ -2132,6 +2336,7 @@ function Collection({ email, onSignOut }) {
   const dismissedPopupIdsRef = useRef(new Set());
   const seenPopupIdsRef = useRef(new Set());
   const seenPopupIdsLoadedForRef = useRef("");
+  const presenceErrorRef = useRef(false);
   const phaseTimer = useRef(null);
   const packPreparationRef = useRef(0);
   const loadingSoundStopRef = useRef(null);
@@ -2227,6 +2432,8 @@ function Collection({ email, onSignOut }) {
         await apiRequest(`/battles/${notification.data.battleId}/${accept ? "accept" : "decline"}`, { method: "POST", body: {} });
       } else if (notification.kind === "risk_duel_invite") {
         await apiRequest(`/risk-duels/${notification.data.riskDuelId}/${accept ? "accept" : "decline"}`, { method: "POST", body: {} });
+      } else if (notification.kind === "risk_duo_invite") {
+        await apiRequest(`/risk-duos/${notification.data.riskDuoId}/${accept ? "accept" : "decline"}`, { method: "POST", body: {} });
       }
       await apiRequest(`/notifications/${notification.id}/read`, { method: "POST", body: {} }).catch(() => {});
       dismissedPopupIdsRef.current.add(notification.id);
@@ -2235,6 +2442,7 @@ function Collection({ email, onSignOut }) {
       if (accept && notification.kind === "trade_offer") goTo("trades");
       else if (accept && notification.kind === "battle_invite") goTo("battle");
       else if (accept && notification.kind === "risk_duel_invite") goTo("risk-duel");
+      else if (accept && notification.kind === "risk_duo_invite") goTo("risk-duel");
       setNotice(accept ? "Invitation acceptée." : "Invitation refusée.");
     } catch (error) {
       setError(error.message);
@@ -2267,6 +2475,37 @@ function Collection({ email, onSignOut }) {
     }).finally(() => { if (!cancelled) setAccountLoading(false); });
     return () => { cancelled = true; };
   }, [onSignOut]);
+  useEffect(() => {
+    if (accountLoading) return undefined;
+    let cancelled = false;
+    let sending = false;
+    const updatePresence = async () => {
+      if (cancelled || sending || document.visibilityState !== "visible") return;
+      sending = true;
+      try {
+        await apiRequest("/presence", { method: "POST", body: {} });
+        presenceErrorRef.current = false;
+      } catch (error) {
+        if (!cancelled && !presenceErrorRef.current) {
+          handleError(`Votre présence en ligne n’a pas pu être actualisée : ${error.message}`);
+          presenceErrorRef.current = true;
+        }
+      } finally {
+        sending = false;
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") updatePresence();
+    };
+    updatePresence();
+    const interval = window.setInterval(updatePresence, 20_000);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [accountLoading, email, handleError]);
   useEffect(() => {
     let cancelled = false;
     apiRequest("/notifications").then(({ notifications }) => {
@@ -2799,6 +3038,16 @@ function Collection({ email, onSignOut }) {
     }
   }
 
+  async function saveCountry(countryCode) {
+    try {
+      const result = await apiRequest("/profile", { method: "POST", body: { countryCode } });
+      setProfile(result.profile);
+      handleNotice(countryCode ? "Votre pays est enregistré et sera visible par vos amis." : "L’affichage de votre pays a été désactivé.");
+    } catch (profileError) {
+      handleError(profileError.message);
+    }
+  }
+
   async function saveAvatar(avatarId) {
     try {
       const result = await apiRequest("/profile", { method: "POST", body: { avatarImage: avatarId || null } });
@@ -2892,7 +3141,7 @@ function Collection({ email, onSignOut }) {
       {actionPopups.length > 0 && <div className="action-popup-stack" aria-live="polite">
         {actionPopups.map((notification) => <article className="action-popup-card" key={notification.id}>
           <div className="action-popup-head">
-            <span className="action-popup-eyebrow">{notification.kind === "friend_request" ? "INVITATION D’AMI" : notification.kind === "trade_offer" ? "PROPOSITION D’ÉCHANGE" : notification.kind === "risk_duel_invite" ? "DUEL DU RISQUE" : "DÉFI EN DUEL"}</span>
+            <span className="action-popup-eyebrow">{notification.kind === "friend_request" ? "INVITATION D’AMI" : notification.kind === "trade_offer" ? "PROPOSITION D’ÉCHANGE" : notification.kind === "risk_duo_invite" ? "DUEL DU RISQUE 2V2" : notification.kind === "risk_duel_invite" ? "DUEL DU RISQUE" : "DÉFI EN DUEL"}</span>
             <button aria-label="Fermer" className="action-popup-close" onClick={() => dismissActionPopup(notification.id)} type="button">×</button>
           </div>
           <p>{notification.message}</p>
@@ -2922,7 +3171,7 @@ function Collection({ email, onSignOut }) {
         </nav>
         <main className="collection-main">
         {accountLoading ? <div className="empty-filter" role="status">Chargement de votre compte et de votre collection…</div> : view === "settings" ? (
-          <SettingsPage profile={profile} onSaveTheme={saveTheme} onSaveAvatar={saveAvatar} />
+          <SettingsPage profile={profile} onSaveTheme={saveTheme} onSaveAvatar={saveAvatar} onSaveCountry={saveCountry} />
         ) : view === "profile" || view === "collection" ? (
           <ProfilePage
             mode={view === "collection" ? "collection" : "showcase"}
