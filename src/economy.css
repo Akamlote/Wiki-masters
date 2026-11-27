@@ -1435,12 +1435,6 @@ h1, h2, h3, h4, h5, h6,
 .battle-challenge-actions { display: flex; align-items: center; gap: 8px; }
 .battle-challenge-actions select { width: min(220px,30vw); height: 40px; padding: 0 11px; border: 1px solid rgba(210,197,244,.17); border-radius: 9px; color: #f2edf9; background: #191824; font-size: 11px; }
 .battle-challenge-actions .primary-button { min-height: 40px; padding: 0 14px; gap: 10px; font-size: 10px; white-space: nowrap; }
-.battle-session-tabs { display: flex; gap: 7px; margin: 17px 0; overflow-x: auto; }
-.battle-session-tabs button { min-width: 118px; display: grid; gap: 4px; padding: 9px 12px; border: 1px solid rgba(255,255,255,.08); border-radius: 9px; color: #cfc8dc; background: rgba(255,255,255,.025); text-align: left; cursor: pointer; }
-.battle-session-tabs button span { font-size: 10px; font-weight: 700; }
-.battle-session-tabs button small { color: #90899d; font-size: 8px; }
-.battle-session-tabs button.battle-session-active { border-color: #a88bff75; background: #a88bff17; box-shadow: inset 0 0 15px #a88bff0c; }
-.battle-session-active small { color: #c7afff !important; }
 .battle-empty-state { min-height: 300px; display: grid; align-content: center; justify-items: center; padding: 32px; border: 1px solid rgba(255,255,255,.07); border-radius: 18px; background: radial-gradient(ellipse at 50% 20%,rgba(168,139,255,.1),transparent 55%),#15141e; text-align: center; }
 .battle-empty-mark { width: 54px; height: 54px; display: grid; place-items: center; margin-bottom: 14px; border: 1px solid #aa8cff44; border-radius: 17px; color: #cab5ff; background: #a88bff14; }
 .battle-empty-mark svg { width: 27px; height: 27px; }
@@ -1606,7 +1600,6 @@ h1, h2, h3, h4, h5, h6,
 .battle-history li a { color: #b89bfa; text-decoration: none; }
 .battle-log-correct { color: #85edb8; font: 700 7px var(--mono); }
 .battle-log-wrong { color: #ff96a4; font: 700 7px var(--mono); }
-.battle-archive-hint { color: #9d96a9; font-size: 9px; }
 .risk-cards-display { grid-template-columns: repeat(2,minmax(0,1fr)); }
 .risk-attack-panel { margin-top: 14px; padding: 16px; border: 1px solid #ffffff12; border-radius: 14px; background: #ffffff04; text-align: center; }
 .risk-attack-panel h2 { margin: 0 0 12px; color: #fff; font-size: 16px; }

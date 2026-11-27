@@ -939,12 +939,8 @@ function BattlePage({ cards, onOpenCard, onError, onNotice, onNavigate, onAccoun
   const previousBattleLogLengths = useRef(new Map());
   const previousBattleStatuses = useRef(new Map());
   const pollErrorShown = useRef(false);
-  const activeBattles = battles.filter((item) => item.status !== "completed");
-  const battle = battles.find((item) => item.id === battleId)
-    || activeBattles.find((item) => ["active", "selecting", "pending"].includes(item.status))
-    || activeBattles[0]
-    || null;
-  const visibleBattles = battles.filter((item) => item.status !== "completed" || item.id === battle?.id);
+  const activeBattles = battles.filter((item) => ["active", "selecting", "pending"].includes(item.status));
+  const battle = activeBattles[0] || battles.find((item) => item.id === battleId) || null;
   const isProposer = battle?.proposerId === battle?.myId;
   const myDeck = battle ? (isProposer ? battle.proposerDeck : battle.recipientDeck) : [];
   const opponentDeck = battle ? (isProposer ? battle.recipientDeck : battle.proposerDeck) : [];
@@ -1062,6 +1058,7 @@ function BattlePage({ cards, onOpenCard, onError, onNotice, onNavigate, onAccoun
     setBusy(true);
     try {
       const result = await action();
+      if (result?.id) setBattleId(result.id);
       await refresh();
       if (typeof notice === "function") {
         if (result.answerReveal) {
@@ -1122,7 +1119,6 @@ function BattlePage({ cards, onOpenCard, onError, onNotice, onNavigate, onAccoun
         <p>{friendListUnavailable ? "La liste d’amis est momentanément inaccessible." : incomingFriendRequests.length ? `${incomingFriendRequests.length} demande${incomingFriendRequests.length > 1 ? "s" : ""} d’amitié en attente : acceptez-la avant de pouvoir lancer un duel.` : "Seuls les amis dont la demande a été acceptée peuvent être défiés."}</p>
         <button className="text-button" onClick={() => onNavigate("friends")} type="button">{incomingFriendRequests.length ? "Accepter une demande" : "Gérer mes amis"} <span aria-hidden="true">↗</span></button>
       </div>}
-      {battle && visibleBattles.length > 1 && <nav className="battle-session-tabs" aria-label="Vos duels">{visibleBattles.map((item) => <button aria-current={item.id === battle.id ? "page" : undefined} className={item.id === battle.id ? "battle-session-active" : ""} key={item.id} onClick={() => setBattleId(item.id)} type="button"><span>{item.isIncoming ? item.proposer : item.recipient}</span><small>{item.status === "pending" ? "Invitation" : item.status === "selecting" ? "Decks" : item.status === "active" ? "En cours" : "Terminé"}</small></button>)}</nav>}
       {!battle && <div className="battle-empty-state"><span className="battle-empty-mark"><NavIcon name="battle" /></span><h2>L’arène vous attend.</h2><p>Défiez un ami dans la liste ci-dessus. Il recevra une invitation à accepter avant le choix des cartes.</p></div>}
       {battle?.status === "pending" && <section className="battle-invitation-card"><span className="battle-invitation-mark"><NavIcon name="battle" /></span><div><p className="eyebrow">INVITATION DE DUEL</p><h2>{battle.isIncoming ? `${battle.proposer} vous défie !` : `Défi envoyé à ${battle.recipient}`}</h2><p>{battle.isIncoming ? "Acceptez pour rejoindre l’arène et choisir vos trois cartes." : "En attente de la réponse de votre ami."}</p></div><div className="battle-invitation-actions">{battle.isIncoming ? <><button className="primary-button" disabled={busy || availableCards.length < 3} onClick={() => runAction(() => apiRequest(`/battles/${battle.id}/accept`, { method: "POST", body: {} }), "Défi accepté. Choisissez vos trois cartes.")} type="button">Accepter le duel</button><button className="secondary-button" disabled={busy} onClick={() => runAction(() => apiRequest(`/battles/${battle.id}/decline`, { method: "POST", body: {} }), "Invitation refusée.")} type="button">Refuser</button></> : <button className="secondary-button" disabled={busy} onClick={() => runAction(() => apiRequest(`/battles/${battle.id}/cancel`, { method: "POST", body: {} }), "Invitation de duel annulée.")} type="button">Annuler le défi</button>}</div></section>}
       {battle?.status === "selecting" && <section className="battle-deck-builder">
@@ -1183,7 +1179,6 @@ function BattlePage({ cards, onOpenCard, onError, onNotice, onNavigate, onAccoun
         {battle.status === "completed" && <div className="battle-result-banner"><span className="battle-result-icon"><SparkleMark /></span><p className="eyebrow">LA BATAILLE EST FINIE</p><h2>{battle.forfeitedBy ? battle.forfeitedBy === battle.myId ? "Battle quittée" : "Victoire par abandon" : myHp === opponentHp ? "Égalité parfaite" : myHp > opponentHp ? "Victoire !" : "Défaite"}</h2><p>{battle.forfeitedBy ? battle.forfeitedBy === battle.myId ? `Votre adversaire remporte ${battle.points?.[battle.winnerId] || 0} points Battle. Aucun gain de pièces pour un abandon.` : `Vous remportez ${battle.points?.[battle.winnerId] || 0} points Battle. Aucun gain de pièces pour un abandon.` : myHp === opponentHp ? "Les deux joueurs terminent avec le même nombre de points de vie. Aucune récompense n’est attribuée." : battle.winnerId === battle.myId ? `Vous avez remporté ${battle.coinReward || 0} pièces et ${battle.points?.[battle.winnerId] || 0} points Battle.` : `${battle.winnerId === battle.proposerId ? battle.proposer : battle.recipient} a remporté ${battle.coinReward || 0} pièces et ${battle.points?.[battle.winnerId] || 0} points Battle.`}</p></div>}
         <details className="battle-history"><summary>Journal du duel · {battle.log.length} réponse{battle.log.length === 1 ? "" : "s"}</summary><ol>{battle.log.map((entry, index) => <li key={`${entry.answeredAt}-${index}`}><span className={entry.correct ? "battle-log-correct" : "battle-log-wrong"}>{entry.correct ? "CORRECT" : entry.timedOut ? "TEMPS ÉCOULÉ" : `−${entry.damage} PV`}</span><span>{entry.difficulty} · {entry.cardTitle}</span>{entry.sourceUrl && <a href={entry.sourceUrl} rel="noreferrer" target="_blank">Source ↗</a>}</li>)}</ol></details>
       </section>}
-      {visibleBattles.length > 1 && <p className="battle-archive-hint">Sélectionnez un autre duel dans l’onglet du haut pour consulter son état.</p>}
       {battleFeedback && <div className={`battle-feedback-screen battle-feedback-${battleFeedback.type}`} role={battleFeedback.type === "error" ? "alert" : "status"}><span>{battleFeedback.type === "error" ? "DUEL · ATTENTION" : "DUEL · MISE À JOUR"}</span><strong>{battleFeedback.message}</strong></div>}
     </section>
   );
@@ -1221,12 +1216,8 @@ function RiskDuelPage({ cards, onError, onNotice, onNavigate, onAccountRefresh }
   const previousStatuses = useRef(new Map());
   const pollErrorShown = useRef(false);
 
-  const activeDuels = duels.filter((item) => item.status !== "completed");
-  const duel = duels.find((item) => item.id === duelId)
-    || activeDuels.find((item) => ["active", "selecting", "pending"].includes(item.status))
-    || activeDuels[0]
-    || null;
-  const visibleDuels = duels.filter((item) => item.status !== "completed" || item.id === duel?.id);
+  const activeDuels = duels.filter((item) => ["active", "selecting", "pending"].includes(item.status));
+  const duel = activeDuels[0] || duels.find((item) => item.id === duelId) || null;
   const isProposer = duel?.proposerId === duel?.myId;
   const myCard = duel ? (isProposer ? duel.proposerCard : duel.recipientCard) : null;
   const opponentCard = duel ? (isProposer ? duel.recipientCard : duel.proposerCard) : null;
@@ -1389,6 +1380,7 @@ function RiskDuelPage({ cards, onError, onNotice, onNavigate, onAccountRefresh }
     const preAttackDuel = duel;
     try {
       const result = await action();
+      if (result?.id) setDuelId(result.id);
       let revealedByWheel = false;
       if (result?.attack && preAttackDuel) {
         const key = `${preAttackDuel.id}-turn${preAttackDuel.turnIndex}`;
@@ -1456,7 +1448,6 @@ function RiskDuelPage({ cards, onError, onNotice, onNavigate, onAccountRefresh }
         <p>{friendListUnavailable ? "La liste d’amis est momentanément inaccessible." : incomingFriendRequests.length ? `${incomingFriendRequests.length} demande${incomingFriendRequests.length > 1 ? "s" : ""} d’amitié en attente : acceptez-la avant de pouvoir lancer un duel.` : "Seuls les amis dont la demande a été acceptée peuvent être défiés."}</p>
         <button className="text-button" onClick={() => onNavigate("friends")} type="button">{incomingFriendRequests.length ? "Accepter une demande" : "Gérer mes amis"} <span aria-hidden="true">↗</span></button>
       </div>}
-      {duel && visibleDuels.length > 1 && <nav className="battle-session-tabs" aria-label="Vos duels du risque">{visibleDuels.map((item) => <button aria-current={item.id === duel.id ? "page" : undefined} className={item.id === duel.id ? "battle-session-active" : ""} key={item.id} onClick={() => setDuelId(item.id)} type="button"><span>{item.isIncoming ? item.proposer : item.recipient}</span><small>{item.status === "pending" ? "Invitation" : item.status === "selecting" ? "Carte" : item.status === "active" ? "En cours" : "Terminé"}</small></button>)}</nav>}
       {!duel && <div className="battle-empty-state"><span className="battle-empty-mark"><NavIcon name="dice" /></span><h2>L’arène du risque vous attend.</h2><p>Défiez un ami dans la liste ci-dessus. Il recevra une invitation à accepter avant le choix des cartes.</p></div>}
       {duel?.status === "pending" && <section className="battle-invitation-card"><span className="battle-invitation-mark"><NavIcon name="dice" /></span><div><p className="eyebrow">INVITATION DE DUEL DU RISQUE</p><h2>{duel.isIncoming ? `${duel.proposer} vous défie !` : `Défi envoyé à ${duel.recipient}`}</h2><p>{duel.isIncoming ? "Acceptez pour rejoindre l’arène et choisir votre carte." : "En attente de la réponse de votre ami."}</p></div><div className="battle-invitation-actions">{duel.isIncoming ? <><button className="primary-button" disabled={busy || !availableCards.length} onClick={() => runAction(() => apiRequest(`/risk-duels/${duel.id}/accept`, { method: "POST", body: {} }), "Défi accepté. Choisissez votre carte.")} type="button">Accepter le duel</button><button className="secondary-button" disabled={busy} onClick={() => runAction(() => apiRequest(`/risk-duels/${duel.id}/decline`, { method: "POST", body: {} }), "Invitation refusée.")} type="button">Refuser</button></> : <button className="secondary-button" disabled={busy} onClick={() => runAction(() => apiRequest(`/risk-duels/${duel.id}/cancel`, { method: "POST", body: {} }), "Invitation de duel du risque annulée.")} type="button">Annuler le défi</button>}</div></section>}
       {duel?.status === "selecting" && <section className="battle-deck-builder">
@@ -1521,7 +1512,6 @@ function RiskDuelPage({ cards, onError, onNotice, onNavigate, onAccountRefresh }
         {duel.status === "completed" && <div className="battle-result-banner"><span className="battle-result-icon"><SparkleMark /></span><p className="eyebrow">LE DUEL EST FINI</p><h2>{duel.forfeitedBy ? duel.forfeitedBy === duel.myId ? "Duel quitté" : "Victoire par abandon" : duel.winnerId === duel.myId ? "Victoire !" : "Défaite"}</h2><p>{duel.forfeitedBy ? duel.forfeitedBy === duel.myId ? "Votre adversaire remporte la partie." : `Vous remportez ${duel.coinReward || 0} pièces.` : duel.winnerId === duel.myId ? `Vous avez remporté ${duel.coinReward || 0} pièces.` : `${duel.winnerId === duel.proposerId ? duel.proposer : duel.recipient} a remporté ${duel.coinReward || 0} pièces.`}</p></div>}
         <details className="battle-history"><summary>Journal du duel · {duel.log.length} attaque{duel.log.length === 1 ? "" : "s"}</summary><ol>{duel.log.map((entry, index) => <li key={`${entry.at}-${index}`}><span className={entry.success ? "battle-log-correct" : "battle-log-wrong"}>{entry.success ? `−${entry.damage}% PV` : "RATÉ"}</span><span>Tentative à {entry.percent}%</span></li>)}</ol></details>
       </section>}
-      {visibleDuels.length > 1 && <p className="battle-archive-hint">Sélectionnez un autre duel dans l’onglet du haut pour consulter son état.</p>}
       {feedback && (!attackReveal || wheelLanded) && <div className={`battle-feedback-screen battle-feedback-${feedback.type}`} role={feedback.type === "error" ? "alert" : "status"}><span>{feedback.type === "error" ? "DUEL DU RISQUE · ATTENTION" : "DUEL DU RISQUE · MISE À JOUR"}</span><strong>{feedback.message}</strong></div>}
     </section>
   );
