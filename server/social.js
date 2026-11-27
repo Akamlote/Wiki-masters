@@ -66,70 +66,77 @@ export function createSocial(db, economy, progression) {
     return liveExtractCache.get(key);
   }
 
-  function listFriends(userId) {
-    const friends = db.prepare(`
-      SELECT u.id, u.username, u.battle_points AS battlePoints
+  async function username(userId) {
+    return (await db.get("SELECT username FROM users WHERE id = ?", userId))?.username;
+  }
+
+  async function areFriends(userId, friendId) {
+    return Boolean(await db.get(`
+      SELECT id FROM friend_requests
+      WHERE status = 'accepted'
+        AND ((requester_id = ? AND recipient_id = ?) OR (requester_id = ? AND recipient_id = ?))
+    `, userId, friendId, friendId, userId));
+  }
+
+  async function listFriends(userId) {
+    const friends = await db.all(`
+      SELECT u.id, u.username, u.battle_points AS "battlePoints"
       FROM friend_requests f
       JOIN users u ON u.id = CASE WHEN f.requester_id = ? THEN f.recipient_id ELSE f.requester_id END
       WHERE f.status = 'accepted' AND (f.requester_id = ? OR f.recipient_id = ?)
-      ORDER BY u.username COLLATE NOCASE
-    `).all(userId, userId, userId);
-    const incoming = db.prepare(`
+      ORDER BY lower(u.username)
+    `, userId, userId, userId);
+    const incoming = await db.all(`
       SELECT f.id, u.username AS from_username, f.created_at
       FROM friend_requests f JOIN users u ON u.id = f.requester_id
       WHERE f.recipient_id = ? AND f.status = 'pending'
       ORDER BY f.created_at DESC
-    `).all(userId);
-    const outgoing = db.prepare(`
+    `, userId);
+    const outgoing = await db.all(`
       SELECT f.id, u.username AS to_username, f.created_at
       FROM friend_requests f JOIN users u ON u.id = f.recipient_id
       WHERE f.requester_id = ? AND f.status = 'pending'
       ORDER BY f.created_at DESC
-    `).all(userId);
+    `, userId);
     return { friends, incoming, outgoing };
   }
 
-  function addFriend(userId, usernameInput) {
-    const username = typeof usernameInput === "string" ? usernameInput.trim() : "";
-    if (!/^[a-zA-Z0-9_]{3,18}$/.test(username)) throw new Error("Entrez un pseudo de 3 à 18 lettres, chiffres ou tirets bas.");
-    const target = db.prepare("SELECT id, username FROM users WHERE username = ? COLLATE NOCASE").get(username);
-    if (!target) throw new Error("Aucun joueur ne correspond à ce pseudo.");
-    if (target.id === userId) throw new Error("Vous ne pouvez pas vous ajouter vous-même.");
-    const existing = db.prepare(`
-      SELECT * FROM friend_requests
-      WHERE (requester_id = ? AND recipient_id = ?) OR (requester_id = ? AND recipient_id = ?)
-    `).get(userId, target.id, target.id, userId);
-    if (existing?.status === "accepted") throw new Error("Ce joueur est déjà votre ami.");
-    if (existing?.status === "pending") throw new Error("Une demande d’amitié est déjà en attente.");
-    return withTransaction(db, () => {
+  async function addFriend(userId, usernameInput) {
+    const requested = typeof usernameInput === "string" ? usernameInput.trim() : "";
+    if (!/^[a-zA-Z0-9_]{3,18}$/.test(requested)) throw new Error("Entrez un pseudo de 3 à 18 lettres, chiffres ou tirets bas.");
+    return withTransaction(db, async () => {
+      const target = await db.get("SELECT id, username FROM users WHERE lower(username) = lower(?)", requested);
+      if (!target) throw new Error("Aucun joueur ne correspond à ce pseudo.");
+      if (target.id === userId) throw new Error("Vous ne pouvez pas vous ajouter vous-même.");
+      const existing = await db.get(`
+        SELECT * FROM friend_requests
+        WHERE (requester_id = ? AND recipient_id = ?) OR (requester_id = ? AND recipient_id = ?)
+      `, userId, target.id, target.id, userId);
+      if (existing?.status === "accepted") throw new Error("Ce joueur est déjà votre ami.");
+      if (existing?.status === "pending") throw new Error("Une demande d’amitié est déjà en attente.");
       const id = randomUUID();
       if (existing) {
-        db.prepare("UPDATE friend_requests SET id = ?, requester_id = ?, recipient_id = ?, status = 'pending', created_at = ? WHERE id = ?")
-          .run(id, userId, target.id, new Date().toISOString(), existing.id);
+        await db.run("UPDATE friend_requests SET id = ?, requester_id = ?, recipient_id = ?, status = 'pending', created_at = ? WHERE id = ?",
+          id, userId, target.id, new Date().toISOString(), existing.id);
       } else {
-        db.prepare("INSERT INTO friend_requests (id, requester_id, recipient_id, status, created_at) VALUES (?, ?, ?, 'pending', ?)")
-          .run(id, userId, target.id, new Date().toISOString());
+        await db.run("INSERT INTO friend_requests (id, requester_id, recipient_id, status, created_at) VALUES (?, ?, ?, 'pending', ?)",
+          id, userId, target.id, new Date().toISOString());
       }
-      economy.notify(target.id, "friend_request", "Vous avez reçu une demande d’amitié.", { requestId: id });
+      await economy.notify(target.id, "friend_request", "Vous avez reçu une demande d’amitié.", { requestId: id });
       return { id, username: target.username };
     });
   }
 
-  function friendCards(userId, friendId) {
+  async function friendCards(userId, friendId) {
     if (!Number.isSafeInteger(friendId)) throw new Error("Choisissez un ami valide.");
-    const friendship = db.prepare(`
-      SELECT id FROM friend_requests
-      WHERE status = 'accepted'
-        AND ((requester_id = ? AND recipient_id = ?) OR (requester_id = ? AND recipient_id = ?))
-    `).get(userId, friendId, friendId, userId);
-    if (!friendship) throw new Error("Les collections sont visibles uniquement entre amis.");
-    return db.prepare("SELECT card_json FROM cards WHERE owner_id = ? AND state = 'owned' ORDER BY created_at DESC")
-      .all(friendId).map((item) => JSON.parse(item.card_json));
+    if (!await areFriends(userId, friendId)) throw new Error("Les collections sont visibles uniquement entre amis.");
+    return (await db.all("SELECT card_json FROM cards WHERE owner_id = ? AND state = 'owned' ORDER BY created_at DESC", friendId))
+      .map((item) => JSON.parse(item.card_json));
   }
 
-  function friendProfile(userId, friendId) {
+  async function friendProfile(userId, friendId) {
     if (!Number.isSafeInteger(friendId) || friendId <= 0) throw new Error("Choisissez un ami valide.");
-    const friend = db.prepare(`
+    const friend = await db.get(`
       SELECT u.id, u.username, u.profile_json, u.xp, u.battle_points
       FROM users u
       WHERE u.id = ? AND EXISTS (
@@ -138,15 +145,15 @@ export function createSocial(db, economy, progression) {
           AND ((f.requester_id = ? AND f.recipient_id = u.id)
             OR (f.requester_id = u.id AND f.recipient_id = ?))
       )
-    `).get(friendId, userId, userId);
+    `, friendId, userId, userId);
     if (!friend) throw new Error("Ce profil est visible uniquement entre amis.");
     const profile = JSON.parse(friend.profile_json);
-    const cards = db.prepare(`
+    const cards = (await db.all(`
       SELECT asset_id, card_json, state, lock_id
       FROM cards
       WHERE owner_id = ? AND state != 'sold'
       ORDER BY created_at DESC
-    `).all(friendId).map((row) => ({
+    `, friendId)).map((row) => ({
       ...enrichCard(JSON.parse(row.card_json)),
       assetId: row.asset_id,
       ownershipState: "public",
@@ -173,16 +180,16 @@ export function createSocial(db, economy, progression) {
     };
   }
 
-  function friendLeaderboard(userId) {
-    const members = db.prepare(`
-      SELECT u.id, u.username, u.battle_points AS battlePoints
+  async function friendLeaderboard(userId) {
+    const members = await db.all(`
+      SELECT u.id, u.username, u.battle_points AS "battlePoints"
       FROM users u
       WHERE u.id = ? OR u.id IN (
         SELECT CASE WHEN f.requester_id = ? THEN f.recipient_id ELSE f.requester_id END
         FROM friend_requests f
         WHERE f.status = 'accepted' AND (f.requester_id = ? OR f.recipient_id = ?)
       )
-    `).all(userId, userId, userId, userId);
+    `, userId, userId, userId, userId);
     const scores = new Map(members.map((member) => [member.id, {
       username: member.username,
       cardCount: 0,
@@ -192,10 +199,9 @@ export function createSocial(db, economy, progression) {
       isYou: member.id === userId,
     }]));
     const rarityRanks = new Map(RARITIES.map((rarity, index) => [rarity.id, index + 1]));
-    const ownedCards = db.prepare(`
-      SELECT owner_id, card_json FROM cards WHERE state = 'owned'
-        AND owner_id IN (${members.map(() => "?").join(",")})
-    `).all(...members.map((member) => member.id));
+    const ownedCards = await db.all(`
+      SELECT owner_id, card_json FROM cards WHERE state = 'owned' AND owner_id = ANY(?)
+    `, members.map((member) => member.id));
     for (const row of ownedCards) {
       const card = JSON.parse(row.card_json);
       const member = scores.get(row.owner_id);
@@ -210,22 +216,25 @@ export function createSocial(db, economy, progression) {
   }
 
   function respondFriend(userId, requestId, accept) {
-    return withTransaction(db, () => {
-      const request = db.prepare("SELECT * FROM friend_requests WHERE id = ? AND recipient_id = ? AND status = 'pending'").get(requestId, userId);
+    return withTransaction(db, async () => {
+      const request = await db.get("SELECT * FROM friend_requests WHERE id = ? AND recipient_id = ? AND status = 'pending'", requestId, userId);
       if (!request) throw new Error("Cette demande n’est plus disponible.");
       const status = accept ? "accepted" : "declined";
-      db.prepare("UPDATE friend_requests SET status = ? WHERE id = ?").run(status, requestId);
-      if (accept) economy.notify(request.requester_id, "friend_accepted", "Votre demande d’amitié a été acceptée.", { requestId });
+      await db.run("UPDATE friend_requests SET status = ? WHERE id = ?", status, requestId);
+      if (accept) await economy.notify(request.requester_id, "friend_accepted", "Votre demande d’amitié a été acceptée.", { requestId });
       return { status };
     });
   }
 
-  function selectedCards(ids, ownerId, tradeId, allowUnlocked = false) {
+  async function selectedCards(ids, ownerId, tradeId, allowUnlocked = false) {
+    if (!ids.length) return [];
+    const rows = await db.all(`
+      SELECT asset_id, owner_id, state, lock_id, card_json FROM cards
+      WHERE owner_id = ? AND asset_id = ANY(?)
+    `, ownerId, ids);
+    const rowsById = new Map(rows.map((row) => [row.asset_id, row]));
     return ids.map((id) => {
-      const row = db.prepare(`
-        SELECT asset_id, owner_id, state, lock_id, card_json FROM cards
-        WHERE asset_id = ? AND owner_id = ?
-      `).get(id, ownerId);
+      const row = rowsById.get(id);
       if (!row || (row.state !== "trade" || row.lock_id !== tradeId) && !(allowUnlocked && row.state === "owned")) {
         throw new Error("Une carte sélectionnée n’est plus disponible pour l’échange.");
       }
@@ -233,23 +242,23 @@ export function createSocial(db, economy, progression) {
     });
   }
 
-  function cardsLockedForTrade(ids, ownerId, tradeId) {
-    const lockedIds = new Set(db.prepare(`
+  async function cardsLockedForTrade(ids, ownerId, tradeId) {
+    const lockedIds = new Set((await db.all(`
       SELECT asset_id FROM cards WHERE owner_id = ? AND state = 'trade' AND lock_id = ?
-    `).all(ownerId, tradeId).map((row) => row.asset_id));
+    `, ownerId, tradeId)).map((row) => row.asset_id));
     return ids.every((id) => lockedIds.has(id));
   }
 
-  function publicTrade(row, userId) {
+  async function publicTrade(row, userId) {
     const offerIds = parseIds(row.offer_ids_json);
     const requestIds = parseIds(row.request_ids_json);
-    const offerCards = selectedCards(offerIds, row.proposer_id, row.id, row.accepted_at === null);
-    const requestCards = selectedCards(requestIds, row.recipient_id, row.id, row.accepted_at === null);
-    const ownCards = db.prepare(`
+    const offerCards = await selectedCards(offerIds, row.proposer_id, row.id, row.accepted_at === null);
+    const requestCards = await selectedCards(requestIds, row.recipient_id, row.id, row.accepted_at === null);
+    const ownCards = (await db.all(`
       SELECT asset_id, card_json, state, lock_id FROM cards
       WHERE owner_id = ? AND (state = 'owned' OR (state = 'trade' AND lock_id = ?))
       ORDER BY created_at DESC
-    `).all(userId, row.id).map((item) => ({
+    `, userId, row.id)).map((item) => ({
       ...JSON.parse(item.card_json),
       assetId: item.asset_id,
       ownershipState: item.state,
@@ -274,228 +283,233 @@ export function createSocial(db, economy, progression) {
   }
 
   function finalizeTradeCountdown(tradeId, now = Date.now()) {
-    return withTransaction(db, () => {
-      const trade = db.prepare(`
+    return withTransaction(db, async () => {
+      const trade = await db.get(`
         SELECT * FROM trades WHERE id = ? AND status = 'pending' AND accepted_at IS NOT NULL AND countdown_ends_at <= ?
-      `).get(tradeId, now);
+      `, tradeId, now);
       if (!trade) return false;
       const offerIds = parseIds(trade.offer_ids_json);
       const requestIds = parseIds(trade.request_ids_json);
       if (
         !offerIds.length
         || !requestIds.length
-        || !cardsLockedForTrade(offerIds, trade.proposer_id, tradeId)
-        || !cardsLockedForTrade(requestIds, trade.recipient_id, tradeId)
+        || !await cardsLockedForTrade(offerIds, trade.proposer_id, tradeId)
+        || !await cardsLockedForTrade(requestIds, trade.recipient_id, tradeId)
       ) {
-        db.prepare("UPDATE cards SET state = 'owned', lock_id = NULL WHERE state = 'trade' AND lock_id = ?").run(tradeId);
-        db.prepare("UPDATE trades SET status = 'cancelled', countdown_ends_at = NULL WHERE id = ?").run(tradeId);
-        economy.notify(trade.proposer_id, "trade_cancelled", "L’échange a été annulé, car une carte n’était plus disponible.", { tradeId });
-        economy.notify(trade.recipient_id, "trade_cancelled", "L’échange a été annulé, car une carte n’était plus disponible.", { tradeId });
+        await db.run("UPDATE cards SET state = 'owned', lock_id = NULL WHERE state = 'trade' AND lock_id = ?", tradeId);
+        await db.run("UPDATE trades SET status = 'cancelled', countdown_ends_at = NULL WHERE id = ?", tradeId);
+        await economy.notify(trade.proposer_id, "trade_cancelled", "L’échange a été annulé, car une carte n’était plus disponible.", { tradeId });
+        await economy.notify(trade.recipient_id, "trade_cancelled", "L’échange a été annulé, car une carte n’était plus disponible.", { tradeId });
         return true;
       }
 
-      const transfer = db.prepare("UPDATE cards SET owner_id = ?, state = 'owned', lock_id = NULL WHERE asset_id = ? AND owner_id = ? AND state = 'trade' AND lock_id = ?");
-      offerIds.forEach((id) => transfer.run(trade.recipient_id, id, trade.proposer_id, tradeId));
-      requestIds.forEach((id) => transfer.run(trade.proposer_id, id, trade.recipient_id, tradeId));
-      db.prepare("UPDATE trades SET status = 'accepted', countdown_ends_at = NULL WHERE id = ?").run(tradeId);
-      economy.notify(trade.proposer_id, "trade_accepted", "L’échange est terminé : les cartes sont dans votre collection.", { tradeId });
-      economy.notify(trade.recipient_id, "trade_accepted", "L’échange est terminé : les cartes sont dans votre collection.", { tradeId });
+      const transfer = "UPDATE cards SET owner_id = ?, state = 'owned', lock_id = NULL WHERE asset_id = ANY(?) AND owner_id = ? AND state = 'trade' AND lock_id = ?";
+      await db.run(transfer, trade.recipient_id, offerIds, trade.proposer_id, tradeId);
+      await db.run(transfer, trade.proposer_id, requestIds, trade.recipient_id, tradeId);
+      await db.run("UPDATE trades SET status = 'accepted', countdown_ends_at = NULL WHERE id = ?", tradeId);
+      await economy.notify(trade.proposer_id, "trade_accepted", "L’échange est terminé : les cartes sont dans votre collection.", { tradeId });
+      await economy.notify(trade.recipient_id, "trade_accepted", "L’échange est terminé : les cartes sont dans votre collection.", { tradeId });
       return true;
     });
   }
 
-  function settleTradeCountdowns(now = Date.now()) {
-    const due = db.prepare(`
+  async function settleTradeCountdowns(now = Date.now()) {
+    const due = await db.all(`
       SELECT id FROM trades WHERE status = 'pending' AND accepted_at IS NOT NULL AND countdown_ends_at <= ?
-    `).all(now);
-    due.forEach(({ id }) => finalizeTradeCountdown(id, now));
+    `, now);
+    for (const { id } of due) await finalizeTradeCountdown(id, now);
   }
 
-  function listTrades(userId) {
-    settleTradeCountdowns();
-    const rows = db.prepare(`
+  async function listTrades(userId) {
+    await settleTradeCountdowns();
+    const rows = await db.all(`
       SELECT t.*, proposer.username AS proposer_name, recipient.username AS recipient_name
       FROM trades t
       JOIN users proposer ON proposer.id = t.proposer_id
       JOIN users recipient ON recipient.id = t.recipient_id
       WHERE t.status = 'pending' AND (t.proposer_id = ? OR t.recipient_id = ?)
       ORDER BY t.created_at DESC
-    `).all(userId, userId);
-    return rows.map((row) => publicTrade(row, userId));
+    `, userId, userId);
+    const trades = [];
+    for (const row of rows) trades.push(await publicTrade(row, userId));
+    return trades;
   }
 
-  function createTrade(userId, { friendId, offerCardIds, requestCardIds = [] }) {
+  async function createTrade(userId, { friendId, offerCardIds, requestCardIds = [] }) {
     offerCardIds = offerCardIds ?? [];
     validateSide(offerCardIds, "Votre proposition");
     validateSide(requestCardIds, "La demande initiale");
     if (!Number.isSafeInteger(friendId) || friendId === userId) throw new Error("Choisissez un ami valide.");
-    return withTransaction(db, () => {
-      const friendship = db.prepare(`
-        SELECT id FROM friend_requests
-        WHERE status = 'accepted'
-          AND ((requester_id = ? AND recipient_id = ?) OR (requester_id = ? AND recipient_id = ?))
-      `).get(userId, friendId, friendId, userId);
-      if (!friendship) throw new Error("Les échanges sont réservés à vos amis.");
-      const offerRows = offerCardIds.map((id) => db.prepare("SELECT asset_id FROM cards WHERE asset_id = ? AND owner_id = ? AND state = 'owned'").get(id, userId));
-      const requestedRows = requestCardIds.map((id) => db.prepare("SELECT asset_id FROM cards WHERE asset_id = ? AND owner_id = ? AND state = 'owned'").get(id, friendId));
-      if (offerRows.some((row) => !row) || requestedRows.some((row) => !row)) throw new Error("Une carte sélectionnée n’est plus disponible pour l’échange.");
+    return withTransaction(db, async () => {
+      if (!await areFriends(userId, friendId)) throw new Error("Les échanges sont réservés à vos amis.");
+      const countOwned = async (ids, ownerId) => ids.length
+        ? (await db.get("SELECT COUNT(*) AS count FROM cards WHERE asset_id = ANY(?) AND owner_id = ? AND state = 'owned'", ids, ownerId)).count
+        : 0;
+      if (await countOwned(offerCardIds, userId) !== offerCardIds.length
+        || await countOwned(requestCardIds, friendId) !== requestCardIds.length) {
+        throw new Error("Une carte sélectionnée n’est plus disponible pour l’échange.");
+      }
       const id = randomUUID();
       const createdAt = new Date().toISOString();
-      db.prepare(`
+      await db.run(`
         INSERT INTO trades (id, proposer_id, recipient_id, offer_ids_json, request_ids_json, created_at)
         VALUES (?, ?, ?, ?, ?, ?)
-      `).run(id, userId, friendId, JSON.stringify(offerCardIds), JSON.stringify(requestCardIds), createdAt);
-      const lock = db.prepare("UPDATE cards SET state = 'trade', lock_id = ? WHERE asset_id = ? AND owner_id = ? AND state = 'owned'");
-      offerCardIds.forEach((cardId) => lock.run(id, cardId, userId));
-      requestCardIds.forEach((cardId) => lock.run(id, cardId, friendId));
-      economy.notify(friendId, "trade_offer", "Vous avez reçu une invitation à négocier un échange.", { tradeId: id });
+      `, id, userId, friendId, JSON.stringify(offerCardIds), JSON.stringify(requestCardIds), createdAt);
+      const lock = "UPDATE cards SET state = 'trade', lock_id = ? WHERE asset_id = ANY(?) AND owner_id = ? AND state = 'owned'";
+      await db.run(lock, id, offerCardIds, userId);
+      await db.run(lock, id, requestCardIds, friendId);
+      await economy.notify(friendId, "trade_offer", "Vous avez reçu une invitation à négocier un échange.", { tradeId: id });
       return { id, createdAt };
     });
   }
 
   function respondTrade(userId, tradeId, accept) {
-    return withTransaction(db, () => {
-      const trade = db.prepare("SELECT * FROM trades WHERE id = ? AND recipient_id = ? AND status = 'pending'").get(tradeId, userId);
+    return withTransaction(db, async () => {
+      const trade = await db.get("SELECT * FROM trades WHERE id = ? AND recipient_id = ? AND status = 'pending'", tradeId, userId);
       if (!trade || trade.accepted_at) throw new Error("Cette invitation n’est plus disponible.");
       if (accept) {
-        db.prepare("UPDATE trades SET accepted_at = ? WHERE id = ?").run(new Date().toISOString(), tradeId);
-        economy.notify(trade.proposer_id, "trade_room_open", "Votre ami a rejoint la salle d’échange.", { tradeId });
+        await db.run("UPDATE trades SET accepted_at = ? WHERE id = ?", new Date().toISOString(), tradeId);
+        await economy.notify(trade.proposer_id, "trade_room_open", "Votre ami a rejoint la salle d’échange.", { tradeId });
         return { status: "negotiating" };
       }
-      db.prepare("UPDATE cards SET state = 'owned', lock_id = NULL WHERE state = 'trade' AND lock_id = ?").run(tradeId);
-      db.prepare("UPDATE trades SET status = 'declined' WHERE id = ?").run(tradeId);
-      economy.notify(trade.proposer_id, "trade_declined", "Votre invitation à échanger a été refusée.", { tradeId });
+      await db.run("UPDATE cards SET state = 'owned', lock_id = NULL WHERE state = 'trade' AND lock_id = ?", tradeId);
+      await db.run("UPDATE trades SET status = 'declined' WHERE id = ?", tradeId);
+      await economy.notify(trade.proposer_id, "trade_declined", "Votre invitation à échanger a été refusée.", { tradeId });
       return { status: "declined" };
     });
   }
 
-  function updateTradeItems(userId, tradeId, cardIds) {
+  async function updateTradeItems(userId, tradeId, cardIds) {
     validateSide(cardIds, "Votre sélection");
-    return withTransaction(db, () => {
-      const trade = db.prepare(`
+    return withTransaction(db, async () => {
+      const trade = await db.get(`
         SELECT * FROM trades WHERE id = ? AND status = 'pending' AND accepted_at IS NOT NULL
           AND (proposer_id = ? OR recipient_id = ?)
-      `).get(tradeId, userId, userId);
+      `, tradeId, userId, userId);
       if (!trade) throw new Error("Cette salle d’échange n’est plus active.");
       const isProposer = trade.proposer_id === userId;
       const ownerId = userId;
-      selectedCards(cardIds, ownerId, tradeId, true);
-      db.prepare("UPDATE cards SET state = 'owned', lock_id = NULL WHERE owner_id = ? AND state = 'trade' AND lock_id = ?")
-        .run(ownerId, tradeId);
-      const lock = db.prepare("UPDATE cards SET state = 'trade', lock_id = ? WHERE asset_id = ? AND owner_id = ? AND state = 'owned'");
-      cardIds.forEach((cardId) => {
-        const result = lock.run(tradeId, cardId, ownerId);
-        if (!result.changes) throw new Error("Une carte sélectionnée vient d’être utilisée ailleurs.");
-      });
+      await selectedCards(cardIds, ownerId, tradeId, true);
+      await db.run("UPDATE cards SET state = 'owned', lock_id = NULL WHERE owner_id = ? AND state = 'trade' AND lock_id = ?",
+        ownerId, tradeId);
+      if (cardIds.length) {
+        const locked = await db.run("UPDATE cards SET state = 'trade', lock_id = ? WHERE asset_id = ANY(?) AND owner_id = ? AND state = 'owned'",
+          tradeId, cardIds, ownerId);
+        if (locked.changes !== cardIds.length) throw new Error("Une carte sélectionnée vient d’être utilisée ailleurs.");
+      }
       const column = isProposer ? "offer_ids_json" : "request_ids_json";
-      db.prepare(`UPDATE trades SET ${column} = ?, proposer_ready = 0, recipient_ready = 0, countdown_ends_at = NULL WHERE id = ?`)
-        .run(JSON.stringify(cardIds), tradeId);
+      await db.run(`UPDATE trades SET ${column} = ?, proposer_ready = 0, recipient_ready = 0, countdown_ends_at = NULL WHERE id = ?`,
+        JSON.stringify(cardIds), tradeId);
       return { updated: true };
     });
   }
 
   function setTradeReady(userId, tradeId, ready) {
-    return withTransaction(db, () => {
-      const trade = db.prepare(`
+    return withTransaction(db, async () => {
+      const trade = await db.get(`
         SELECT * FROM trades WHERE id = ? AND status = 'pending' AND accepted_at IS NOT NULL
           AND (proposer_id = ? OR recipient_id = ?)
-      `).get(tradeId, userId, userId);
+      `, tradeId, userId, userId);
       if (!trade) throw new Error("Cette salle d’échange n’est plus active.");
       const offerIds = parseIds(trade.offer_ids_json);
       const requestIds = parseIds(trade.request_ids_json);
       if (!offerIds.length || !requestIds.length) throw new Error("Les cartes des deux joueurs sont requises avant la confirmation de l’échange.");
-      selectedCards(offerIds, trade.proposer_id, tradeId);
-      selectedCards(requestIds, trade.recipient_id, tradeId);
+      await selectedCards(offerIds, trade.proposer_id, tradeId);
+      await selectedCards(requestIds, trade.recipient_id, tradeId);
       const column = trade.proposer_id === userId ? "proposer_ready" : "recipient_ready";
       if (Boolean(trade[column]) === ready && trade.countdown_ends_at) {
         return { ready, countdownEndsAt: trade.countdown_ends_at };
       }
-      db.prepare(`UPDATE trades SET ${column} = ?, countdown_ends_at = NULL WHERE id = ?`).run(ready ? 1 : 0, tradeId);
-      const updated = db.prepare("SELECT * FROM trades WHERE id = ?").get(tradeId);
+      await db.run(`UPDATE trades SET ${column} = ?, countdown_ends_at = NULL WHERE id = ?`, ready ? 1 : 0, tradeId);
+      const updated = await db.get("SELECT * FROM trades WHERE id = ?", tradeId);
       if (updated.proposer_ready && updated.recipient_ready) {
-        db.prepare("UPDATE trades SET countdown_ends_at = ? WHERE id = ?").run(Date.now() + TRADE_COUNTDOWN_MS, tradeId);
-        economy.notify(trade.proposer_id, "trade_countdown", "Les deux joueurs sont prêts : validation de l’échange dans 5 secondes.", { tradeId });
-        economy.notify(trade.recipient_id, "trade_countdown", "Les deux joueurs sont prêts : validation de l’échange dans 5 secondes.", { tradeId });
+        const countdownEndsAt = Date.now() + TRADE_COUNTDOWN_MS;
+        await db.run("UPDATE trades SET countdown_ends_at = ? WHERE id = ?", countdownEndsAt, tradeId);
+        await economy.notify(trade.proposer_id, "trade_countdown", "Les deux joueurs sont prêts : validation de l’échange dans 5 secondes.", { tradeId });
+        await economy.notify(trade.recipient_id, "trade_countdown", "Les deux joueurs sont prêts : validation de l’échange dans 5 secondes.", { tradeId });
+        return { ready: Boolean(ready), countdownEndsAt };
       }
-      return { ready: Boolean(ready), countdownEndsAt: updated.proposer_ready && updated.recipient_ready ? db.prepare("SELECT countdown_ends_at AS endsAt FROM trades WHERE id = ?").get(tradeId).endsAt : null };
+      return { ready: Boolean(ready), countdownEndsAt: null };
     });
   }
 
   function cancelTrade(userId, tradeId) {
-    return withTransaction(db, () => {
-      const trade = db.prepare(`
+    return withTransaction(db, async () => {
+      const trade = await db.get(`
         SELECT * FROM trades WHERE id = ? AND status = 'pending' AND (proposer_id = ? OR recipient_id = ?)
-      `).get(tradeId, userId, userId);
+      `, tradeId, userId, userId);
       if (!trade) throw new Error("Cette salle d’échange n’est plus active.");
-      db.prepare("UPDATE cards SET state = 'owned', lock_id = NULL WHERE state = 'trade' AND lock_id = ?").run(tradeId);
-      db.prepare("UPDATE trades SET status = 'cancelled', countdown_ends_at = NULL WHERE id = ?").run(tradeId);
+      await db.run("UPDATE cards SET state = 'owned', lock_id = NULL WHERE state = 'trade' AND lock_id = ?", tradeId);
+      await db.run("UPDATE trades SET status = 'cancelled', countdown_ends_at = NULL WHERE id = ?", tradeId);
       const otherUserId = trade.proposer_id === userId ? trade.recipient_id : trade.proposer_id;
-      economy.notify(otherUserId, "trade_cancelled", "L’autre joueur a annulé la salle d’échange ; vos cartes sont de nouveau disponibles.", { tradeId });
+      await economy.notify(otherUserId, "trade_cancelled", "L’autre joueur a annulé la salle d’échange ; vos cartes sont de nouveau disponibles.", { tradeId });
       return { status: "cancelled" };
     });
   }
 
-  function listNotifications(userId) {
-    return db.prepare(`
+  async function listNotifications(userId) {
+    const items = (await db.all(`
       SELECT id, kind, message, data_json, read_at, created_at
       FROM notifications WHERE user_id = ?
       ORDER BY created_at DESC LIMIT 50
-    `).all(userId).map((item) => {
-      const data = JSON.parse(item.data_json);
+    `, userId)).map((item) => ({ item, data: JSON.parse(item.data_json) }));
+    // Each actionable notification stays clickable only while its invitation is still pending;
+    // the checks are batched per kind rather than run once per notification.
+    const pendingIds = async (kind, key, sql) => {
+      const ids = items.filter(({ item, data }) => item.kind === kind && data[key]).map(({ data }) => String(data[key]));
+      return new Set(ids.length ? (await db.all(sql, ids, userId)).map((row) => row.id) : []);
+    };
+    const pendingBattles = await pendingIds("battle_invite", "battleId",
+      "SELECT id FROM battles WHERE id = ANY(?) AND recipient_id = ? AND status = 'pending'");
+    const pendingTrades = await pendingIds("trade_offer", "tradeId",
+      "SELECT id FROM trades WHERE id = ANY(?) AND recipient_id = ? AND status = 'pending' AND accepted_at IS NULL");
+    const pendingRequests = await pendingIds("friend_request", "requestId",
+      "SELECT id FROM friend_requests WHERE id = ANY(?) AND recipient_id = ? AND status = 'pending'");
+    return items.map(({ item, data }) => {
       let actionValid = true;
-      if (item.kind === "battle_invite") {
-        actionValid = Boolean(data.battleId && db.prepare(
-          "SELECT 1 FROM battles WHERE id = ? AND recipient_id = ? AND status = 'pending'",
-        ).get(data.battleId, userId));
-      } else if (item.kind === "trade_offer") {
-        actionValid = Boolean(data.tradeId && db.prepare(
-          "SELECT 1 FROM trades WHERE id = ? AND recipient_id = ? AND status = 'pending' AND accepted_at IS NULL",
-        ).get(data.tradeId, userId));
-      } else if (item.kind === "friend_request") {
-        actionValid = Boolean(data.requestId && db.prepare(
-          "SELECT 1 FROM friend_requests WHERE id = ? AND recipient_id = ? AND status = 'pending'",
-        ).get(data.requestId, userId));
-      }
+      if (item.kind === "battle_invite") actionValid = Boolean(data.battleId && pendingBattles.has(String(data.battleId)));
+      else if (item.kind === "trade_offer") actionValid = Boolean(data.tradeId && pendingTrades.has(String(data.tradeId)));
+      else if (item.kind === "friend_request") actionValid = Boolean(data.requestId && pendingRequests.has(String(data.requestId)));
       return { ...item, data, unread: !item.read_at, actionValid };
     });
   }
 
-  function markNotificationRead(userId, notificationId) {
-    const result = db.prepare("UPDATE notifications SET read_at = ? WHERE id = ? AND user_id = ? AND read_at IS NULL")
-      .run(new Date().toISOString(), notificationId, userId);
+  async function markNotificationRead(userId, notificationId) {
+    const result = await db.run("UPDATE notifications SET read_at = ? WHERE id = ? AND user_id = ? AND read_at IS NULL",
+      new Date().toISOString(), notificationId, userId);
     if (!result.changes) throw new Error("Cette notification n’existe pas ou a déjà été lue.");
     return { ok: true };
   }
 
-  function markAllNotificationsRead(userId) {
-    const result = db.prepare("UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL")
-      .run(new Date().toISOString(), userId);
+  async function markAllNotificationsRead(userId) {
+    const result = await db.run("UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL",
+      new Date().toISOString(), userId);
     return { ok: true, updated: result.changes };
   }
 
-  function requireBattleParticipant(userId, battleId) {
-    const battle = db.prepare("SELECT * FROM battles WHERE id = ? AND (proposer_id = ? OR recipient_id = ?)")
-      .get(battleId, userId, userId);
+  async function requireBattleParticipant(userId, battleId) {
+    const battle = await db.get("SELECT * FROM battles WHERE id = ? AND (proposer_id = ? OR recipient_id = ?)",
+      battleId, userId, userId);
     if (!battle) throw new Error("Ce duel n’existe pas ou ne vous est pas destiné.");
     return battle;
   }
 
-  function battleCardSnapshot(assetId, ownerId) {
-    const row = db.prepare("SELECT asset_id, card_json FROM cards WHERE asset_id = ? AND owner_id = ? AND state = 'owned'").get(assetId, ownerId);
+  async function battleCardSnapshot(assetId, ownerId) {
+    const row = await db.get("SELECT asset_id, card_json FROM cards WHERE asset_id = ? AND owner_id = ? AND state = 'owned'", assetId, ownerId);
     if (!row) throw new Error("Une carte choisie n’est plus disponible.");
     return { ...enrichCard(JSON.parse(row.card_json)), assetId: row.asset_id };
   }
 
-  function battleQuestion(battle, questionIndex, liveState) {
+  async function battleQuestion(battle, questionIndex, liveState) {
     const card = JSON.parse(battle.attack_card_json);
     const log = JSON.parse(battle.log_json || "[]");
     const allDecks = [...JSON.parse(battle.proposer_deck_json), ...JSON.parse(battle.recipient_deck_json)];
     const questionRecipientId = battle.turn_index % 2 === 0 ? battle.recipient_id : battle.proposer_id;
-    const previousEntries = db.prepare(`
+    const previousEntries = (await db.all(`
       SELECT log_json FROM battles
       WHERE id != ? AND (proposer_id = ? OR recipient_id = ?)
       ORDER BY updated_at DESC LIMIT 40
-    `).all(battle.id, questionRecipientId, questionRecipientId)
+    `, battle.id, questionRecipientId, questionRecipientId))
       .flatMap(({ log_json }) => JSON.parse(log_json || "[]"))
       .filter((entry) => entry.cardTitle === card.title);
     const usedFacts = log
@@ -531,7 +545,7 @@ export function createSocial(db, economy, progression) {
     };
   }
 
-  function finishBattleIfNeeded(battle, hp) {
+  async function finishBattleIfNeeded(battle, hp) {
     if (hp[battle.proposer_id] > 0 && hp[battle.recipient_id] > 0 && battle.turn_index < BATTLE_TURN_COUNT) return false;
     const winnerId = hp[battle.proposer_id] === hp[battle.recipient_id]
       ? null
@@ -540,36 +554,38 @@ export function createSocial(db, economy, progression) {
     const coinReward = winnerId ? randomInt(10, 16) : 0;
     const proposerPoints = winnerId === battle.proposer_id ? battleReward : 0;
     const recipientPoints = winnerId === battle.recipient_id ? battleReward : 0;
-    const finalized = db.prepare(`UPDATE battles SET status = 'completed', turn_index = ?, question_index = ?,
+    const finalized = await db.run(`UPDATE battles SET status = 'completed', turn_index = ?, question_index = ?,
       hit_points_json = ?, log_json = ?, current_question_json = NULL, question_started_at = NULL,
       attack_card_json = NULL, attack_selection_started_at = NULL, round_rewards_json = ?, proposer_points = ?,
-      recipient_points = ?, coin_reward = ?, updated_at = ? WHERE id = ? AND status = 'active'`)
-      .run(battle.turn_index, battle.question_index, JSON.stringify(hp), battle.log_json, "[]",
-        proposerPoints, recipientPoints, coinReward, new Date().toISOString(), battle.id);
+      recipient_points = ?, coin_reward = ?, updated_at = ? WHERE id = ? AND status = 'active'`,
+    battle.turn_index, battle.question_index, JSON.stringify(hp), battle.log_json, "[]",
+    proposerPoints, recipientPoints, coinReward, new Date().toISOString(), battle.id);
     if (finalized.changes !== 1) return false;
     for (const key of liveExtractCache.keys()) {
       if (key.startsWith(`${battle.id}:`)) liveExtractCache.delete(key);
     }
-    const winnerName = winnerId ? db.prepare("SELECT username FROM users WHERE id = ?").get(winnerId).username : "";
-    if (winnerId) db.prepare("UPDATE users SET coins = coins + ?, battle_points = battle_points + ? WHERE id = ?")
-      .run(coinReward, battleReward, winnerId);
+    const winnerName = winnerId ? await username(winnerId) : "";
+    if (winnerId) {
+      await db.run("UPDATE users SET coins = coins + ?, battle_points = battle_points + ? WHERE id = ?",
+        coinReward, battleReward, winnerId);
+    }
     const outcome = winnerName
       ? `${winnerName} remporte le duel : ${coinReward} pièces et ${battleReward} points Battle.`
       : "Le duel se termine sur une égalité : aucune récompense n’est attribuée.";
-    economy.notify(battle.proposer_id, "battle_finished", outcome, { battleId: battle.id, winnerId, battleReward, coinReward });
-    economy.notify(battle.recipient_id, "battle_finished", outcome, { battleId: battle.id, winnerId, battleReward, coinReward });
+    await economy.notify(battle.proposer_id, "battle_finished", outcome, { battleId: battle.id, winnerId, battleReward, coinReward });
+    await economy.notify(battle.recipient_id, "battle_finished", outcome, { battleId: battle.id, winnerId, battleReward, coinReward });
     if (winnerId) {
       const loserId = winnerId === battle.proposer_id ? battle.recipient_id : battle.proposer_id;
-      progression.grantXp(winnerId, XP_BATTLE_WIN);
-      progression.grantXp(loserId, XP_BATTLE_LOSS);
+      await progression.grantXp(winnerId, XP_BATTLE_WIN);
+      await progression.grantXp(loserId, XP_BATTLE_LOSS);
     } else {
-      progression.grantXp(battle.proposer_id, XP_BATTLE_DRAW);
-      progression.grantXp(battle.recipient_id, XP_BATTLE_DRAW);
+      await progression.grantXp(battle.proposer_id, XP_BATTLE_DRAW);
+      await progression.grantXp(battle.recipient_id, XP_BATTLE_DRAW);
     }
     return { coinReward };
   }
 
-  function recordBattleAnswer(battle, answerIndex, timedOut = false) {
+  async function recordBattleAnswer(battle, answerIndex, timedOut = false) {
     const question = JSON.parse(battle.current_question_json);
     const defenderId = battle.turn_index % 2 === 0 ? battle.recipient_id : battle.proposer_id;
     const attackerId = battle.turn_index % 2 === 0 ? battle.proposer_id : battle.recipient_id;
@@ -625,29 +641,33 @@ export function createSocial(db, economy, progression) {
       proposer_points: battle.proposer_points,
       recipient_points: battle.recipient_points,
     };
-    const completionReward = finishBattleIfNeeded(updatedBattle, hp);
+    const completionReward = await finishBattleIfNeeded(updatedBattle, hp);
     if (completionReward !== false) {
       return { correct, damage, answerReveal, ...completionReward };
     }
-    db.prepare(`UPDATE battles SET turn_index = ?, question_index = ?, current_question_json = NULL,
+    await db.run(`UPDATE battles SET turn_index = ?, question_index = ?, current_question_json = NULL,
       question_started_at = NULL, attack_card_json = ?, attack_selection_started_at = ?,
-      hit_points_json = ?, log_json = ?, round_rewards_json = ?, proposer_points = ?, recipient_points = ?, updated_at = ? WHERE id = ?`)
-      .run(updatedBattle.turn_index, updatedBattle.question_index, updatedBattle.attack_card_json, updatedBattle.attack_selection_started_at,
-        JSON.stringify(hp), JSON.stringify(log), updatedBattle.round_rewards_json,
-        updatedBattle.proposer_points, updatedBattle.recipient_points, new Date().toISOString(), battle.id);
+      hit_points_json = ?, log_json = ?, round_rewards_json = ?, proposer_points = ?, recipient_points = ?, updated_at = ? WHERE id = ?`,
+    updatedBattle.turn_index, updatedBattle.question_index, updatedBattle.attack_card_json, updatedBattle.attack_selection_started_at,
+    JSON.stringify(hp), JSON.stringify(log), updatedBattle.round_rewards_json,
+    updatedBattle.proposer_points, updatedBattle.recipient_points, new Date().toISOString(), battle.id);
     return { correct, damage, answerReveal, skipped };
   }
 
-  function prepareBattleQuestion(battle) {
+  const loadBattle = (battleId) => db.get("SELECT * FROM battles WHERE id = ?", battleId);
+
+  // Advances an active battle (timeouts, automatic attack card, next question). It writes, so
+  // callers run it inside a transaction on a freshly read row.
+  async function prepareBattleQuestion(battle) {
     if (battle.status !== "active") return battle;
     if (battle.current_question_json && (JSON.parse(battle.current_question_json).quizVersion || 0) < BATTLE_QUIZ_VERSION) {
-      db.prepare("UPDATE battles SET current_question_json = NULL, question_started_at = NULL, updated_at = ? WHERE id = ?")
-        .run(new Date().toISOString(), battle.id);
-      battle = db.prepare("SELECT * FROM battles WHERE id = ?").get(battle.id);
+      await db.run("UPDATE battles SET current_question_json = NULL, question_started_at = NULL, updated_at = ? WHERE id = ?",
+        new Date().toISOString(), battle.id);
+      battle = await loadBattle(battle.id);
     }
     if (battle.current_question_json && Date.now() >= battle.question_started_at + BATTLE_QUESTION_MS) {
-      recordBattleAnswer(battle, -1, true);
-      battle = db.prepare("SELECT * FROM battles WHERE id = ?").get(battle.id);
+      await recordBattleAnswer(battle, -1, true);
+      battle = await loadBattle(battle.id);
       if (battle.status !== "active") return battle;
     }
     if (!battle.current_question_json) {
@@ -657,27 +677,32 @@ export function createSocial(db, economy, progression) {
         const attackerDeck = JSON.parse(attackerId === battle.proposer_id ? battle.proposer_deck_json : battle.recipient_deck_json);
         const isSelectionExpired = Date.now() >= selectionStartedAt + BATTLE_ATTACK_SELECTION_MS;
         if (battle.attack_selection_started_at === null) {
-          db.prepare("UPDATE battles SET attack_selection_started_at = ?, updated_at = ? WHERE id = ?")
-            .run(selectionStartedAt, new Date().toISOString(), battle.id);
+          await db.run("UPDATE battles SET attack_selection_started_at = ?, updated_at = ? WHERE id = ?",
+            selectionStartedAt, new Date().toISOString(), battle.id);
         } else if (isSelectionExpired) {
-          db.prepare("UPDATE battles SET attack_card_json = ?, updated_at = ? WHERE id = ? AND attack_card_json IS NULL")
-            .run(JSON.stringify(attackerDeck[0]), new Date().toISOString(), battle.id);
+          await db.run("UPDATE battles SET attack_card_json = ?, updated_at = ? WHERE id = ? AND attack_card_json IS NULL",
+            JSON.stringify(attackerDeck[0]), new Date().toISOString(), battle.id);
           kickOffLiveExtract(battle.id, battle.turn_index, attackerDeck[0]);
         }
-        battle = db.prepare("SELECT * FROM battles WHERE id = ?").get(battle.id);
+        battle = await loadBattle(battle.id);
         if (!battle.attack_card_json) return battle;
       }
       const liveState = liveExtractForBattle(battle);
       if (liveState.status === "pending") return battle;
-      const question = battleQuestion(battle, battle.question_index, liveState);
-      db.prepare("UPDATE battles SET current_question_json = ?, question_started_at = ?, updated_at = ? WHERE id = ?")
-        .run(JSON.stringify(question), Date.now(), new Date().toISOString(), battle.id);
-      battle = db.prepare("SELECT * FROM battles WHERE id = ?").get(battle.id);
+      const question = await battleQuestion(battle, battle.question_index, liveState);
+      await db.run("UPDATE battles SET current_question_json = ?, question_started_at = ?, updated_at = ? WHERE id = ?",
+        JSON.stringify(question), Date.now(), new Date().toISOString(), battle.id);
+      battle = await loadBattle(battle.id);
     }
     return battle;
   }
 
-  function publicBattle(battle, userId) {
+  function advanceBattle(battleId) {
+    return withTransaction(db, async () => prepareBattleQuestion(await loadBattle(battleId)));
+  }
+
+  // `battle` may already carry proposer_name / recipient_name (joined by listBattles).
+  async function publicBattle(battle, userId) {
     const current = battle.current_question_json ? JSON.parse(battle.current_question_json) : null;
     const attackerId = battle.turn_index % 2 === 0 ? battle.proposer_id : battle.recipient_id;
     const question = current ? {
@@ -699,8 +724,8 @@ export function createSocial(db, economy, progression) {
       status: battle.status,
       proposerId: battle.proposer_id,
       recipientId: battle.recipient_id,
-      proposer: db.prepare("SELECT username FROM users WHERE id = ?").get(battle.proposer_id).username,
-      recipient: db.prepare("SELECT username FROM users WHERE id = ?").get(battle.recipient_id).username,
+      proposer: battle.proposer_name ?? await username(battle.proposer_id),
+      recipient: battle.recipient_name ?? await username(battle.recipient_id),
       isIncoming: battle.recipient_id === userId,
       myId: userId,
       proposerDeck: safeDeck(battle.proposer_deck_json),
@@ -727,82 +752,82 @@ export function createSocial(db, economy, progression) {
     };
   }
 
-  function createBattle(userId, { friendId }) {
+  async function createBattle(userId, { friendId }) {
     if (!Number.isSafeInteger(friendId) || friendId === userId) throw new Error("Choisissez un ami valide.");
-    const friendship = db.prepare(`SELECT id FROM friend_requests WHERE status = 'accepted'
-      AND ((requester_id = ? AND recipient_id = ?) OR (requester_id = ? AND recipient_id = ?))`)
-      .get(userId, friendId, friendId, userId);
-    if (!friendship) throw new Error("Vous pouvez défier uniquement un ami.");
-    const busy = db.prepare(`SELECT id FROM battles WHERE status IN ('pending', 'selecting', 'active')
-      AND ((proposer_id = ? AND recipient_id = ?) OR (proposer_id = ? AND recipient_id = ?))`)
-      .get(userId, friendId, friendId, userId);
-    if (busy) throw new Error("Un duel est déjà en attente ou en cours avec cet ami.");
-    const id = randomUUID();
-    const now = new Date().toISOString();
-    db.prepare("INSERT INTO battles (id, proposer_id, recipient_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)")
-      .run(id, userId, friendId, now, now);
-    const proposer = db.prepare("SELECT username FROM users WHERE id = ?").get(userId).username;
-    economy.notify(friendId, "battle_invite", `${proposer} vous défie en duel de cartes.`, { battleId: id });
-    return { id };
+    return withTransaction(db, async () => {
+      if (!await areFriends(userId, friendId)) throw new Error("Vous pouvez défier uniquement un ami.");
+      const busy = await db.get(`SELECT id FROM battles WHERE status IN ('pending', 'selecting', 'active')
+        AND ((proposer_id = ? AND recipient_id = ?) OR (proposer_id = ? AND recipient_id = ?))`,
+      userId, friendId, friendId, userId);
+      if (busy) throw new Error("Un duel est déjà en attente ou en cours avec cet ami.");
+      const id = randomUUID();
+      const now = new Date().toISOString();
+      await db.run("INSERT INTO battles (id, proposer_id, recipient_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+        id, userId, friendId, now, now);
+      const proposer = await username(userId);
+      await economy.notify(friendId, "battle_invite", `${proposer} vous défie en duel de cartes.`, { battleId: id });
+      return { id };
+    });
   }
 
   function respondBattle(userId, battleId, accept) {
-    return withTransaction(db, () => {
-      const battle = db.prepare("SELECT * FROM battles WHERE id = ? AND recipient_id = ? AND status = 'pending'").get(battleId, userId);
+    return withTransaction(db, async () => {
+      const battle = await db.get("SELECT * FROM battles WHERE id = ? AND recipient_id = ? AND status = 'pending'", battleId, userId);
       if (!battle) throw new Error("Cette invitation de duel n’est plus disponible.");
       const status = accept ? "selecting" : "declined";
-      db.prepare("UPDATE battles SET status = ?, updated_at = ? WHERE id = ?").run(status, new Date().toISOString(), battleId);
-      economy.notify(battle.proposer_id, accept ? "battle_accepted" : "battle_declined",
+      await db.run("UPDATE battles SET status = ?, updated_at = ? WHERE id = ?", status, new Date().toISOString(), battleId);
+      await economy.notify(battle.proposer_id, accept ? "battle_accepted" : "battle_declined",
         accept ? "Votre ami a accepté le duel. Choisissez vos trois cartes." : "Votre invitation de duel a été refusée.", { battleId });
       return { status };
     });
   }
 
   function cancelBattle(userId, battleId) {
-    return withTransaction(db, () => {
-      const battle = db.prepare("SELECT * FROM battles WHERE id = ? AND proposer_id = ? AND status = 'pending'").get(battleId, userId);
+    return withTransaction(db, async () => {
+      const battle = await db.get("SELECT * FROM battles WHERE id = ? AND proposer_id = ? AND status = 'pending'", battleId, userId);
       if (!battle) throw new Error("Cette invitation ne peut plus être annulée.");
-      db.prepare("UPDATE battles SET status = 'cancelled', updated_at = ? WHERE id = ?").run(new Date().toISOString(), battleId);
-      const proposer = db.prepare("SELECT username FROM users WHERE id = ?").get(userId)?.username || "Votre ami";
-      economy.notify(battle.recipient_id, "battle_cancelled", `${proposer} a annulé son invitation de duel.`, { battleId });
+      await db.run("UPDATE battles SET status = 'cancelled', updated_at = ? WHERE id = ?", new Date().toISOString(), battleId);
+      const proposer = (await username(userId)) || "Votre ami";
+      await economy.notify(battle.recipient_id, "battle_cancelled", `${proposer} a annulé son invitation de duel.`, { battleId });
       return { status: "cancelled" };
     });
   }
 
   function forfeitBattle(userId, battleId) {
-    return withTransaction(db, () => {
-      const battle = db.prepare(`SELECT * FROM battles WHERE id = ?
-        AND (proposer_id = ? OR recipient_id = ?) AND status IN ('selecting', 'active')`)
-        .get(battleId, userId, userId);
+    return withTransaction(db, async () => {
+      const battle = await db.get(`SELECT * FROM battles WHERE id = ?
+        AND (proposer_id = ? OR recipient_id = ?) AND status IN ('selecting', 'active')`,
+      battleId, userId, userId);
       if (!battle) throw new Error("Ce duel ne peut plus être quitté.");
       const winnerId = battle.proposer_id === userId ? battle.recipient_id : battle.proposer_id;
       const reward = randomInt(15, 31);
       const proposerPoints = winnerId === battle.proposer_id ? reward : 0;
       const recipientPoints = winnerId === battle.recipient_id ? reward : 0;
-      db.prepare(`UPDATE battles SET status = 'completed', current_question_json = NULL, question_started_at = NULL,
+      await db.run(`UPDATE battles SET status = 'completed', current_question_json = NULL, question_started_at = NULL,
         attack_card_json = NULL, attack_selection_started_at = NULL, proposer_points = ?, recipient_points = ?,
-        forfeited_by = ?, updated_at = ? WHERE id = ?`)
-        .run(proposerPoints, recipientPoints, userId, new Date().toISOString(), battleId);
-      db.prepare("UPDATE users SET battle_points = battle_points + ? WHERE id = ?").run(reward, winnerId);
-      const quitter = db.prepare("SELECT username FROM users WHERE id = ?").get(userId)?.username || "Votre adversaire";
-      economy.notify(winnerId, "battle_finished", `${quitter} a quitté la battle. Vous gagnez le duel et ${reward} points Battle, sans pièces.`, { battleId, winnerId, battleReward: reward, coinReward: 0, forfeited: true });
-      economy.notify(userId, "battle_finished", `Vous avez quitté la battle. Votre adversaire gagne ${reward} points Battle, sans pièces.`, { battleId, winnerId, battleReward: reward, coinReward: 0, forfeited: true });
-      progression.grantXp(winnerId, XP_BATTLE_WIN);
+        forfeited_by = ?, updated_at = ? WHERE id = ?`,
+      proposerPoints, recipientPoints, userId, new Date().toISOString(), battleId);
+      await db.run("UPDATE users SET battle_points = battle_points + ? WHERE id = ?", reward, winnerId);
+      const quitter = (await username(userId)) || "Votre adversaire";
+      await economy.notify(winnerId, "battle_finished", `${quitter} a quitté la battle. Vous gagnez le duel et ${reward} points Battle, sans pièces.`, { battleId, winnerId, battleReward: reward, coinReward: 0, forfeited: true });
+      await economy.notify(userId, "battle_finished", `Vous avez quitté la battle. Votre adversaire gagne ${reward} points Battle, sans pièces.`, { battleId, winnerId, battleReward: reward, coinReward: 0, forfeited: true });
+      await progression.grantXp(winnerId, XP_BATTLE_WIN);
       return { status: "completed", winnerId, forfeitedBy: userId, reward };
     });
   }
 
-  function setBattleDeck(userId, battleId, assetIds) {
+  async function setBattleDeck(userId, battleId, assetIds) {
     if (!Array.isArray(assetIds) || assetIds.length !== 3 || new Set(assetIds).size !== 3 || assetIds.some((id) => typeof id !== "string")) {
       throw new Error("Choisissez exactement trois cartes différentes pour le duel.");
     }
-    return withTransaction(db, () => {
-      const battle = requireBattleParticipant(userId, battleId);
+    return withTransaction(db, async () => {
+      const battle = await requireBattleParticipant(userId, battleId);
       if (battle.status !== "selecting") throw new Error("La sélection des cartes n’est pas ouverte.");
-      const deck = assetIds.map((id) => battleCardSnapshot(id, userId));
+      const deck = [];
+      for (const id of assetIds) deck.push(await battleCardSnapshot(id, userId));
       const column = battle.proposer_id === userId ? "proposer_deck_json" : "recipient_deck_json";
-      db.prepare(`UPDATE battles SET ${column} = ?, updated_at = ? WHERE id = ?`).run(JSON.stringify(deck), new Date().toISOString(), battleId);
-      const updated = db.prepare("SELECT * FROM battles WHERE id = ?").get(battleId);
+      await db.run(`UPDATE battles SET ${column} = ?, updated_at = ? WHERE id = ?`, JSON.stringify(deck), new Date().toISOString(), battleId);
+      const updated = await loadBattle(battleId);
       const proposerDeck = JSON.parse(updated.proposer_deck_json);
       const recipientDeck = JSON.parse(updated.recipient_deck_json);
       if (proposerDeck.length === 3 && recipientDeck.length === 3) {
@@ -810,37 +835,46 @@ export function createSocial(db, economy, progression) {
           [updated.proposer_id]: Math.max(1, Math.ceil(proposerDeck.reduce((sum, card) => sum + (card.defense || 0), 0) / 50)),
           [updated.recipient_id]: Math.max(1, Math.ceil(recipientDeck.reduce((sum, card) => sum + (card.defense || 0), 0) / 50)),
         };
-        db.prepare("UPDATE battles SET status = 'active', hit_points_json = ?, attack_selection_started_at = ?, updated_at = ? WHERE id = ?")
-          .run(JSON.stringify(hp), Date.now(), new Date().toISOString(), battleId);
-        economy.notify(updated.proposer_id, "battle_started", "Les deux decks sont prêts : le duel commence !", { battleId });
-        economy.notify(updated.recipient_id, "battle_started", "Les deux decks sont prêts : le duel commence !", { battleId });
+        await db.run("UPDATE battles SET status = 'active', hit_points_json = ?, attack_selection_started_at = ?, updated_at = ? WHERE id = ?",
+          JSON.stringify(hp), Date.now(), new Date().toISOString(), battleId);
+        await economy.notify(updated.proposer_id, "battle_started", "Les deux decks sont prêts : le duel commence !", { battleId });
+        await economy.notify(updated.recipient_id, "battle_started", "Les deux decks sont prêts : le duel commence !", { battleId });
       }
-      return { status: db.prepare("SELECT status FROM battles WHERE id = ?").get(battleId).status };
+      return { status: (await db.get("SELECT status FROM battles WHERE id = ?", battleId)).status };
     });
   }
 
-  function listBattles(userId) {
-    const battles = db.prepare(`SELECT * FROM battles WHERE (proposer_id = ? OR recipient_id = ?)
-      ORDER BY CASE WHEN status IN ('pending', 'selecting', 'active') THEN 0 ELSE 1 END, updated_at DESC LIMIT 30`)
-      .all(userId, userId).map((battle) => publicBattle(prepareBattleQuestion(battle), userId));
+  async function listBattles(userId) {
+    const rows = await db.all(`SELECT b.*, proposer.username AS proposer_name, recipient.username AS recipient_name
+      FROM battles b
+      JOIN users proposer ON proposer.id = b.proposer_id
+      JOIN users recipient ON recipient.id = b.recipient_id
+      WHERE (b.proposer_id = ? OR b.recipient_id = ?)
+      ORDER BY CASE WHEN b.status IN ('pending', 'selecting', 'active') THEN 0 ELSE 1 END, b.updated_at DESC LIMIT 30`,
+    userId, userId);
+    const battles = [];
+    for (const row of rows) {
+      const battle = row.status === "active" ? await advanceBattle(row.id) : row;
+      battles.push(await publicBattle({ ...battle, proposer_name: row.proposer_name, recipient_name: row.recipient_name }, userId));
+    }
     return { battles, serverNow: Date.now() };
   }
 
-  function answerBattle(userId, battleId, questionId, answerIndex) {
+  async function answerBattle(userId, battleId, questionId, answerIndex) {
     if (!Number.isInteger(answerIndex) || answerIndex < -1 || answerIndex > 3) throw new Error("Choisissez une réponse valide.");
     if (typeof questionId !== "string") throw new Error("Cette question n’est plus active.");
-    return withTransaction(db, () => {
-      let battle = requireBattleParticipant(userId, battleId);
+    return withTransaction(db, async () => {
+      let battle = await requireBattleParticipant(userId, battleId);
       if (battle.status !== "active") throw new Error("Ce duel n’attend pas de réponse.");
       const questionBeforeCheck = battle.current_question_json ? JSON.parse(battle.current_question_json) : null;
       const previousLogLength = JSON.parse(battle.log_json).length;
-      battle = prepareBattleQuestion(battle);
-      if (battle.status !== "active") return { battle: publicBattle(battle, userId), timedOut: true };
+      battle = await prepareBattleQuestion(battle);
+      if (battle.status !== "active") return { battle: await publicBattle(battle, userId), timedOut: true };
       const question = JSON.parse(battle.current_question_json);
       if (questionBeforeCheck?.id === questionId && question.id !== questionId) {
         const timedOutEntry = JSON.parse(battle.log_json)[previousLogLength];
         return {
-          battle: publicBattle(battle, userId),
+          battle: await publicBattle(battle, userId),
           timedOut: true,
           correct: false,
           damage: timedOutEntry?.damage || 0,
@@ -862,25 +896,25 @@ export function createSocial(db, economy, progression) {
       const defenderId = battle.turn_index % 2 === 0 ? battle.recipient_id : battle.proposer_id;
       if (userId !== defenderId) throw new Error("C’est au joueur adverse de répondre à cette question.");
       if (Date.now() >= battle.question_started_at + BATTLE_QUESTION_MS) {
-        const result = recordBattleAnswer(battle, -1, true);
+        const result = await recordBattleAnswer(battle, -1, true);
         return {
-          battle: publicBattle(prepareBattleQuestion(db.prepare("SELECT * FROM battles WHERE id = ?").get(battleId)), userId),
+          battle: await publicBattle(await prepareBattleQuestion(await loadBattle(battleId)), userId),
           timedOut: true,
           ...result,
         };
       }
-      const result = recordBattleAnswer(battle, answerIndex);
-      battle = db.prepare("SELECT * FROM battles WHERE id = ?").get(battleId);
-      return { battle: publicBattle(prepareBattleQuestion(battle), userId), timedOut: false, ...result };
+      const result = await recordBattleAnswer(battle, answerIndex);
+      battle = await loadBattle(battleId);
+      return { battle: await publicBattle(await prepareBattleQuestion(battle), userId), timedOut: false, ...result };
     });
   }
 
-  function selectBattleAttackCard(userId, battleId, assetId) {
+  async function selectBattleAttackCard(userId, battleId, assetId) {
     if (typeof assetId !== "string") throw new Error("Choisissez une carte d’attaque valide.");
-    return withTransaction(db, () => {
-      let battle = requireBattleParticipant(userId, battleId);
+    return withTransaction(db, async () => {
+      let battle = await requireBattleParticipant(userId, battleId);
       if (battle.status !== "active" || battle.current_question_json) throw new Error("La sélection de carte d’attaque n’est pas ouverte.");
-      battle = prepareBattleQuestion(battle);
+      battle = await prepareBattleQuestion(battle);
       if (battle.status !== "active" || battle.current_question_json) throw new Error("Le délai de sélection est terminé.");
       const attackerId = battle.turn_index % 2 === 0 ? battle.proposer_id : battle.recipient_id;
       if (userId !== attackerId) throw new Error("C’est à l’autre joueur de choisir sa carte d’attaque.");
@@ -888,29 +922,27 @@ export function createSocial(db, economy, progression) {
       const deck = JSON.parse(userId === battle.proposer_id ? battle.proposer_deck_json : battle.recipient_deck_json);
       const attackCard = deck.find((card) => card.assetId === assetId);
       if (!attackCard) throw new Error("Choisissez une carte de votre deck.");
-      db.prepare("UPDATE battles SET attack_card_json = ?, updated_at = ? WHERE id = ? AND attack_card_json IS NULL")
-        .run(JSON.stringify(attackCard), new Date().toISOString(), battleId);
-      battle = db.prepare("SELECT * FROM battles WHERE id = ?").get(battleId);
+      await db.run("UPDATE battles SET attack_card_json = ?, updated_at = ? WHERE id = ? AND attack_card_json IS NULL",
+        JSON.stringify(attackCard), new Date().toISOString(), battleId);
+      battle = await loadBattle(battleId);
       // Fire-and-forget: this begins immediately while the client plays its "carte
       // sélectionnée · préparation des questions" animation, and the next poll (~1.5s later)
       // picks up the live extract if it finished in time.
       kickOffLiveExtract(battleId, battle.turn_index, attackCard);
-      return { battle: publicBattle(battle, userId) };
+      return { battle: await publicBattle(battle, userId) };
     });
   }
 
-  function settleActiveBattles() {
+  async function settleActiveBattles() {
     const now = Date.now();
-    const activeIds = db.prepare(`SELECT id FROM battles
+    const activeIds = await db.all(`SELECT id FROM battles
       WHERE status = 'active' AND (
         (current_question_json IS NOT NULL AND (question_started_at IS NULL OR question_started_at <= ?))
         OR (current_question_json IS NULL AND (
           attack_card_json IS NOT NULL OR attack_selection_started_at IS NULL OR attack_selection_started_at <= ?
         ))
-      )`).all(now - BATTLE_QUESTION_MS, now - BATTLE_ATTACK_SELECTION_MS);
-    for (const { id } of activeIds) {
-      withTransaction(db, () => prepareBattleQuestion(db.prepare("SELECT * FROM battles WHERE id = ?").get(id)));
-    }
+      )`, now - BATTLE_QUESTION_MS, now - BATTLE_ATTACK_SELECTION_MS);
+    for (const { id } of activeIds) await advanceBattle(id);
   }
 
   return {

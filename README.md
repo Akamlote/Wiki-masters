@@ -4,7 +4,7 @@ Application locale de collection de cartes inspirées d’articles Wikipédia. L
 
 ## Démarrer
 
-Prérequis : Node.js 22 ou plus récent (le serveur utilise `node:sqlite`).
+Prérequis : Node.js 20 ou plus récent. La base de données est PostgreSQL : soit hébergée (Supabase, voir plus bas), soit embarquée localement sans rien installer.
 
 Sous Windows, double-cliquez sur `start.bat`. Il installe les dépendances si nécessaire, lance l’API et l’interface, puis ouvre `http://localhost:5173/`. Gardez cette même adresse et le même dossier de projet pour retrouver vos comptes et données.
 
@@ -21,7 +21,7 @@ Double-cliquez une seule fois sur `start-partage.bat`. Le script compile la vers
 
 Laissez la fenêtre ouverte et le PC allumé avec Internet : fermer le tunnel ou éteindre le PC rend immédiatement le site inaccessible. Le lien temporaire change au prochain lancement. Les données restent dans votre dossier `data` ; le tunnel ne copie pas la base chez Cloudflare. Aucune configuration de routeur, adresse IP publique ou inscription Cloudflare n’est nécessaire.
 
-**À réserver aux essais entre proches :** TryCloudflare est un tunnel de test sans garantie de disponibilité, pas un hébergement de production. Cloudflare relaie les requêtes du navigateur vers ton PC ; la base SQLite reste sur le PC, mais n’entre pas d’informations privées ou sensibles dans l’application. Le lien donne accès à la page de création de compte à toute personne qui le possède ; ferme la fenêtre pour couper l’accès. Cloudflare impose aussi ses limites de tunnel temporaire. Pour un site permanent ou un accès restreint, il faudra ensuite configurer un tunnel nommé avec contrôle d’accès ou un hébergeur.
+**À réserver aux essais entre proches :** TryCloudflare est un tunnel de test sans garantie de disponibilité, pas un hébergement de production. Cloudflare relaie les requêtes du navigateur vers ton PC ; la base reste sur le PC (ou chez Supabase si `DATABASE_URL` est configurée), mais n’entre pas d’informations privées ou sensibles dans l’application. Le lien donne accès à la page de création de compte à toute personne qui le possède ; ferme la fenêtre pour couper l’accès. Cloudflare impose aussi ses limites de tunnel temporaire. Pour un site permanent ou un accès restreint, il faudra ensuite configurer un tunnel nommé avec contrôle d’accès ou un hébergeur.
 
 Pour lancer la version compilée :
 
@@ -30,11 +30,11 @@ npm run build
 npm run start
 ```
 
-L’application locale utilise le port `5173` pour l’interface et `3001` pour son API ; le mode de partage choisit automatiquement un port disponible. Les comptes sont enregistrés dans `data/wiki-wonders.sqlite`. Pour déplacer la base, définissez `WIKI_WONDERS_DATA` avant de lancer le serveur.
+L’application locale utilise le port `5173` pour l’interface et `3001` pour son API ; le mode de partage choisit automatiquement un port disponible. Sans configuration, les comptes sont enregistrés dans une base PostgreSQL embarquée ([PGlite](https://pglite.dev)) dans le dossier `data/pglite`. Pour déplacer ce dossier, définissez `WIKI_WONDERS_DATA` avant de lancer le serveur. Pour utiliser une base hébergée, voir la section Supabase ci-dessous.
 
 ## Comptes, collection et économie
 
-Les comptes sont stockés localement dans SQLite ; les mots de passe sont dérivés avec scrypt et les sessions utilisent un cookie HttpOnly. Les collections et profils sont conservés par le serveur de cette installation, pas seulement dans le navigateur.
+Les comptes sont stockés dans PostgreSQL (local ou Supabase) ; les mots de passe sont dérivés avec scrypt et les sessions utilisent un cookie HttpOnly. Les collections et profils sont conservés par le serveur de cette installation, pas seulement dans le navigateur.
 
 Chaque nouvelle carte est générée côté serveur à partir d’un article Wikimedia et ajoutée au compte lors de la validation du tirage. Une carte possédée peut être vendue pour une pièce ou mise aux enchères. Les mises sont réservées ; si un autre joueur surenchérit, la mise précédente est remboursée et une notification est créée. Une annonce est verrouillée jusqu’à la fin de son compte à rebours, et un compte ne peut pas publier plus de cinq annonces actives. Le prix de départ et la durée suggérés dépendent de la rareté. Le serveur règle les enchères échues même si la page du marché n’est pas ouverte.
 
@@ -44,7 +44,7 @@ Le classement « Guilde » compare votre collection à celles de vos amis accept
 
 Une invitation d’échange ne choisit ni ne bloque de carte : l’ami l’accepte d’abord, puis la salle commune s’ouvre pour que chacun compose son offre en direct. Les cartes de la collection proposent aussi un duel d’entraînement local, qui compare attaque, défense et puissance sans modifier l’inventaire ni les pièces.
 
-Toutes les cartes proposées dans une salle sont verrouillées jusqu’au transfert, au refus ou à l’annulation. Les enchères montrent une boîte de mise dédiée, un tri par date de publication ou fin imminente, ainsi que les pseudos et montants des mises réelles ; leur actualisation s’effectue toutes les 2,5 secondes lorsque le marché est ouvert. Les annonces et enchères de démonstration ne sont pas présentées comme des joueurs réels. Les opérations de pièces, ventes, enchères, récompenses de duel et échanges sont vérifiées et exécutées par le serveur avec des transactions SQLite.
+Toutes les cartes proposées dans une salle sont verrouillées jusqu’au transfert, au refus ou à l’annulation. Les enchères montrent une boîte de mise dédiée, un tri par date de publication ou fin imminente, ainsi que les pseudos et montants des mises réelles ; leur actualisation s’effectue toutes les 2,5 secondes lorsque le marché est ouvert. Les annonces et enchères de démonstration ne sont pas présentées comme des joueurs réels. Les opérations de pièces, ventes, enchères, récompenses de duel et échanges sont vérifiées et exécutées par le serveur avec des transactions PostgreSQL, exécutées une à la fois grâce à un verrou consultatif (`pg_advisory_xact_lock`) afin qu’aucune pièce ne soit dépensée deux fois.
 
 **Portée locale :** le serveur écoute uniquement sur la boucle locale. Marché, comptes, amis et échanges ne sont partagés qu’entre les comptes utilisant cette même installation ; ce n’est pas un service en ligne accessible à distance. La base n’est pas chiffrée et aucune procédure de récupération de mot de passe n’est fournie. Sauvegardez le dossier `data` avant toute réinstallation ou suppression.
 
@@ -67,6 +67,24 @@ Les paiements passent par **Stripe Checkout** (page de paiement hébergée par S
 2. Relancez le serveur (`start.bat`, `start-partage.bat` ou `npm run dev`/`npm run start`).
 
 **Sans `STRIPE_SECRET_KEY` configurée**, la boutique reste visible mais affiche un message d’avertissement explicite et les boutons d’achat sont désactivés : aucun paiement n’est simulé et aucune pièce n’est jamais créditée sans confirmation réelle de Stripe. Le serveur crée une session de paiement Stripe, redirige vers la page Stripe, puis vérifie le statut du paiement (`payment_status === "paid"`) au retour avant de créditer le compte ; chaque session de paiement n’est traitée qu’une seule fois. Les prix proposés (1,99 € à 19,99 €, Pass de combat à 7,99 €) sont indicatifs et modifiables dans `src/shop-config.js`.
+
+## Base de données hébergée sur Supabase
+
+Le serveur lit la variable `DATABASE_URL`. Lorsqu’elle est définie, il se connecte à ce PostgreSQL au lieu de la base locale ; les tables sont créées automatiquement au premier démarrage (le script est idempotent et se trouve dans `server/schema.sql`).
+
+1. Créez un projet sur [supabase.com](https://supabase.com) et notez le mot de passe de la base.
+2. Dans le projet, cliquez sur **Connect** et copiez la chaîne de connexion **Session pooler** (compatible IPv4, port `5432`). Le *Transaction pooler* (port `6543`) fonctionne aussi.
+3. Ajoutez-la au fichier `.env` à la racine du projet (voir `.env.example`), en remplaçant `[YOUR-PASSWORD]` :
+   ```
+   DATABASE_URL=postgresql://postgres.<ref-projet>:<mot-de-passe>@aws-0-<region>.pooler.supabase.com:5432/postgres
+   ```
+4. Relancez le serveur : la console affiche `Wiki Wonders database: PostgreSQL (DATABASE_URL)`.
+
+La connexion est chiffrée (TLS). Pour qu’elle soit aussi authentifiée, téléchargez le certificat dans **Project Settings → Database → SSL Configuration** et indiquez son chemin dans `DATABASE_SSL_CA`. `DATABASE_POOL_SIZE` (10 par défaut) règle le nombre de connexions simultanées.
+
+**Sécurité :** la Row Level Security est activée sur toutes les tables, sans aucune policy. Le serveur, connecté en propriétaire des tables, n’est pas concerné, mais l’API REST publique de Supabase (clés `anon` / `publishable`) ne peut ni lire ni modifier les comptes, hash de mots de passe ou pièces. N’ajoutez pas de policy ouvrant ces tables, et ne partagez jamais la chaîne `DATABASE_URL` : elle donne un accès complet à la base. Les conseillers Supabase signaleront « RLS enabled, no policy » : c’est voulu.
+
+Pour de bonnes performances, hébergez le serveur Node dans la même région que le projet Supabase : chaque requête de l’API fait plusieurs allers-retours vers la base.
 
 ## Tests
 

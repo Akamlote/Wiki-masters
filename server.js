@@ -71,19 +71,32 @@ function configuredPort() {
   return port;
 }
 
-export function startServer({ production = process.argv.includes("--production"), dbPath, port: portOption } = {}) {
-  const databasePath = dbPath
-    ? resolve(dbPath)
-    : process.env.WIKI_WONDERS_DATA
-      ? resolve(process.env.WIKI_WONDERS_DATA)
-      : resolve(projectRoot, "data", "wiki-wonders.sqlite");
-  const db = openDatabase(databasePath);
+// DATABASE_URL (PostgreSQL, e.g. Supabase) wins; otherwise a local embedded PostgreSQL (PGlite)
+// is stored in WIKI_WONDERS_DATA or data/pglite so the app still runs without any server.
+function databaseTarget(dbPath) {
+  if (dbPath) return dbPath;
+  if (process.env.DATABASE_URL) return process.env.DATABASE_URL;
+  return resolve(process.env.WIKI_WONDERS_DATA || resolve(projectRoot, "data", "pglite"));
+}
+
+export async function startServer({ production = process.argv.includes("--production"), dbPath, port: portOption } = {}) {
+  const target = databaseTarget(dbPath);
+  const db = await openDatabase(target);
+  console.log(db.kind === "postgres"
+    ? "Wiki Wonders database: PostgreSQL (DATABASE_URL)"
+    : `Wiki Wonders database: local PGlite (${target})`);
   const apiHandler = createApiHandler(db);
-  const maintenance = setInterval(() => {
+  let maintenanceRunning = false;
+  const maintenance = setInterval(async () => {
+    // With a remote database one pass can take longer than the interval: never overlap.
+    if (maintenanceRunning) return;
+    maintenanceRunning = true;
     try {
-      apiHandler.maintenance();
+      await apiHandler.maintenance();
     } catch (error) {
       console.error("Wiki Wonders maintenance error:", error);
+    } finally {
+      maintenanceRunning = false;
     }
   }, 1000);
   maintenance.unref();
@@ -116,5 +129,9 @@ export function startServer({ production = process.argv.includes("--production")
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  startServer();
+  startServer().catch((error) => {
+    console.error("Wiki Wonders could not start:", error.message);
+    if (process.env.DATABASE_URL) console.error("Check DATABASE_URL in .env (see README, section Supabase).");
+    process.exit(1);
+  });
 }

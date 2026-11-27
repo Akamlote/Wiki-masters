@@ -6,7 +6,7 @@ import { getBox, rollBoxRarity } from "../src/boxes.js";
 import { discoverArticles } from "../src/wikipedia.js";
 import { RARITIES } from "../src/rarity.js";
 import { PACK_TYPES as PACK_TYPE_META, PACK_TYPE_IDS } from "../src/pack-types.js";
-import { withTransaction } from "./db.js";
+import { isUniqueViolation, withTransaction } from "./db.js";
 import { createEconomy } from "./economy.js";
 import { createProgression } from "./progression.js";
 import { createSocial } from "./social.js";
@@ -178,11 +178,14 @@ function computeBoosterState(row, packType, now = Date.now()) {
   return { charges, updatedAt };
 }
 
-function syncBoosterState(db, row, packType, now = Date.now()) {
+async function syncBoosterState(db, row, packType, now = Date.now()) {
   const config = effectivePackConfig(packType, !!row.battle_pass_active);
   const state = computeBoosterState(row, packType, now);
   if (state.charges !== row[config.chargesCol] || state.updatedAt !== row[config.updatedCol]) {
-    db.prepare(`UPDATE users SET ${config.chargesCol} = ?, ${config.updatedCol} = ? WHERE id = ?`).run(state.charges, state.updatedAt, row.id);
+    // Only applies if the stored values are still those this state was computed from, so a
+    // concurrent pack opening can never be overwritten by a stale recharge.
+    await db.run(`UPDATE users SET ${config.chargesCol} = ?, ${config.updatedCol} = ? WHERE id = ? AND ${config.chargesCol} = ? AND ${config.updatedCol} = ?`,
+      state.charges, state.updatedAt, row.id, row[config.chargesCol], row[config.updatedCol]);
   }
   return state;
 }
@@ -198,9 +201,9 @@ function boosterPayload(state, packType, battlePassActive, now = Date.now()) {
   };
 }
 
-function syncAllBoosterStates(db, row, now = Date.now()) {
+async function syncAllBoosterStates(db, row, now = Date.now()) {
   const states = {};
-  for (const packType of PACK_TYPE_IDS) states[packType] = syncBoosterState(db, row, packType, now);
+  for (const packType of PACK_TYPE_IDS) states[packType] = await syncBoosterState(db, row, packType, now);
   return states;
 }
 
@@ -210,10 +213,26 @@ function allBoosterPayload(states, battlePassActive, now = Date.now()) {
   return payload;
 }
 
-function packCardsFromDb(db, userId) {
-  return db.prepare("SELECT card_json, state, lock_id FROM cards WHERE owner_id = ? ORDER BY created_at DESC")
-    .all(userId)
+async function packCardsFromDb(db, userId) {
+  return (await db.all("SELECT card_json, state, lock_id FROM cards WHERE owner_id = ? ORDER BY created_at DESC", userId))
     .map((row) => ({ ...enrichCard(JSON.parse(row.card_json)), ownershipState: row.state, lockId: row.lock_id }));
+}
+
+// One multi-row INSERT instead of one round trip per card (the database may be remote).
+async function insertCards(db, ownerId, cards, state = "owned") {
+  if (!cards.length) return;
+  const values = [];
+  const params = [];
+  for (const card of cards) {
+    const assetId = card.assetId;
+    values.push("(?, ?, ?, ?, ?)");
+    params.push(assetId, ownerId, JSON.stringify(card), state, card.collectedAt || new Date().toISOString());
+  }
+  await db.run(`INSERT INTO cards (asset_id, owner_id, card_json, state, created_at) VALUES ${values.join(", ")}`, ...params);
+}
+
+async function userSummaryWithBooster(db, row, progression) {
+  return userSummary(row, allBoosterPayload(await syncAllBoosterStates(db, row), !!row.battle_pass_active), progression);
 }
 
 function packInputCard(card) {
@@ -263,10 +282,10 @@ export function createApiHandler(db) {
   async function authenticate(req) {
     const token = cookieValue(req, "ww_session");
     if (!token || token.length > 256) throw new HttpError(401, "Connectez-vous pour continuer.");
-    const session = db.prepare(`
+    const session = await db.get(`
       SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = ? AND s.expires_at > ?
-    `).get(hashToken(token), Date.now());
+    `, hashToken(token), Date.now());
     if (!session) throw new HttpError(401, "Votre session a expiré. Connectez-vous de nouveau.");
     return session;
   }
@@ -274,11 +293,11 @@ export function createApiHandler(db) {
   async function openPack(user, packType) {
     if (!PACK_TYPES[packType]) throw new HttpError(400, "Type de paquet invalide.");
     const battlePassActive = !!user.battle_pass_active;
-    const state = syncBoosterState(db, user, packType);
+    const state = await syncBoosterState(db, user, packType);
     if (state.charges < 1) throw new HttpError(409, "Aucun paquet disponible pour le moment. Patientez le temps de la recharge.");
     const box = getBox(PACK_TYPES[packType].boxId);
     const discoveries = [];
-    const ownedIds = new Set(packCardsFromDb(db, user.id).map((card) => card.id));
+    const ownedIds = new Set((await packCardsFromDb(db, user.id)).map((card) => card.id));
     const cardsPerPack = battlePassActive ? 5 * BATTLE_PASS.yieldMultiplier : 5;
     let lastDiscoveryError = null;
     try {
@@ -304,14 +323,20 @@ export function createApiHandler(db) {
         : "Aucun nouvel article n’est disponible pour ce tirage. Réessayez dans un instant.");
     }
     const packId = randomUUID();
-    db.prepare("INSERT INTO packs (id, owner_id, cards_json, created_at) VALUES (?, ?, ?, ?)")
-      .run(packId, user.id, JSON.stringify(discoveries), new Date().toISOString());
-    const config = effectivePackConfig(packType, battlePassActive);
-    const newCharges = state.charges - 1;
-    const newUpdatedAt = state.charges >= config.maxCharges ? Date.now() : state.updatedAt;
-    db.prepare(`UPDATE users SET ${config.chargesCol} = ?, ${config.updatedCol} = ? WHERE id = ?`).run(newCharges, newUpdatedAt, user.id);
-    const freshUser = db.prepare("SELECT * FROM users WHERE id = ?").get(user.id);
-    const booster = allBoosterPayload(syncAllBoosterStates(db, freshUser), !!freshUser.battle_pass_active);
+    // The Wikimedia fetch above took time: the charge is re-checked and spent atomically.
+    const booster = await withTransaction(db, async () => {
+      const liveUser = await db.get("SELECT * FROM users WHERE id = ?", user.id);
+      const config = effectivePackConfig(packType, !!liveUser.battle_pass_active);
+      const liveState = computeBoosterState(liveUser, packType);
+      if (liveState.charges < 1) throw new HttpError(409, "Aucun paquet disponible pour le moment. Patientez le temps de la recharge.");
+      await db.run("INSERT INTO packs (id, owner_id, cards_json, created_at) VALUES (?, ?, ?, ?)",
+        packId, user.id, JSON.stringify(discoveries), new Date().toISOString());
+      const newCharges = liveState.charges - 1;
+      const newUpdatedAt = liveState.charges >= config.maxCharges ? Date.now() : liveState.updatedAt;
+      await db.run(`UPDATE users SET ${config.chargesCol} = ?, ${config.updatedCol} = ? WHERE id = ?`, newCharges, newUpdatedAt, user.id);
+      const freshUser = await db.get("SELECT * FROM users WHERE id = ?", user.id);
+      return allBoosterPayload(await syncAllBoosterStates(db, freshUser), !!freshUser.battle_pass_active);
+    });
     return { packId, cards: discoveries, booster };
   }
 
@@ -337,28 +362,27 @@ export function createApiHandler(db) {
         const password = passwordInput(body.password);
         const salt = randomBytes(16);
         const passwordHash = await scrypt(password, salt, 64);
+        const profileJson = JSON.stringify({
+          displayName: username,
+          featuredCardIds: [],
+          theme: DEFAULT_THEME_ID,
+          avatarImage: validAvatarImage(body.avatarImage),
+        });
         let user;
         try {
-          user = withTransaction(db, () => {
-            const result = db.prepare(`
-              INSERT INTO users (email, username, password_salt, password_hash, profile_json, created_at)
-              VALUES (?, ?, ?, ?, ?, ?)
-            `).run(email, username, salt.toString("base64"), Buffer.from(passwordHash).toString("base64"), JSON.stringify({
-              displayName: username,
-              featuredCardIds: [],
-              theme: DEFAULT_THEME_ID,
-              avatarImage: validAvatarImage(body.avatarImage),
-            }), new Date().toISOString());
-            return db.prepare("SELECT * FROM users WHERE id = ?").get(Number(result.lastInsertRowid));
-          });
+          user = await db.get(`
+            INSERT INTO users (email, username, password_salt, password_hash, profile_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            RETURNING *
+          `, email, username, salt.toString("base64"), Buffer.from(passwordHash).toString("base64"), profileJson, new Date().toISOString());
         } catch (error) {
-          if (String(error).includes("UNIQUE")) throw new HttpError(409, "Cette adresse e-mail ou ce pseudo est déjà utilisé.");
+          if (isUniqueViolation(error)) throw new HttpError(409, "Cette adresse e-mail ou ce pseudo est déjà utilisé.");
           throw error;
         }
         const token = randomBytes(32).toString("base64url");
-        db.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")
-          .run(hashToken(token), user.id, Date.now() + SESSION_TTL_MS);
-        json(res, 201, { user: userSummary(user, allBoosterPayload(syncAllBoosterStates(db, user), !!user.battle_pass_active), progression) }, { "Set-Cookie": sessionCookie(token, req) });
+        await db.run("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+          hashToken(token), user.id, Date.now() + SESSION_TTL_MS);
+        json(res, 201, { user: await userSummaryWithBooster(db, user, progression) }, { "Set-Cookie": sessionCookie(token, req) });
         return true;
       }
 
@@ -366,7 +390,7 @@ export function createApiHandler(db) {
         const body = await readJson(req);
         const email = validEmail(body.email);
         const password = passwordInput(body.password);
-        const user = db.prepare("SELECT * FROM users WHERE email = ? COLLATE NOCASE").get(email);
+        const user = await db.get("SELECT * FROM users WHERE lower(email) = lower(?)", email);
         if (!user) throw new HttpError(401, "Identifiants incorrects.");
         const passwordHash = await scrypt(password, Buffer.from(user.password_salt, "base64"), 64);
         const expectedHash = Buffer.from(user.password_hash, "base64");
@@ -374,44 +398,44 @@ export function createApiHandler(db) {
           throw new HttpError(401, "Identifiants incorrects.");
         }
         const token = randomBytes(32).toString("base64url");
-        db.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")
-          .run(hashToken(token), user.id, Date.now() + SESSION_TTL_MS);
-        json(res, 200, { user: userSummary(user, allBoosterPayload(syncAllBoosterStates(db, user), !!user.battle_pass_active), progression) }, { "Set-Cookie": sessionCookie(token, req) });
+        await db.run("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+          hashToken(token), user.id, Date.now() + SESSION_TTL_MS);
+        json(res, 200, { user: await userSummaryWithBooster(db, user, progression) }, { "Set-Cookie": sessionCookie(token, req) });
         return true;
       }
 
       if (method === "POST" && path === "/api/auth/logout") {
         const token = cookieValue(req, "ww_session");
-        if (token) db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(hashToken(token));
+        if (token) await db.run("DELETE FROM sessions WHERE token_hash = ?", hashToken(token));
         json(res, 200, { ok: true }, { "Set-Cookie": clearSessionCookie(req) });
         return true;
       }
 
       if (method === "GET" && path === "/api/auth/me") {
         const user = await authenticate(req);
-        economy.settleExpiredAuctions();
-        const unreadCount = db.prepare("SELECT COUNT(*) AS count FROM notifications WHERE user_id = ? AND read_at IS NULL").get(user.id).count;
-        const freshUser = db.prepare("SELECT * FROM users WHERE id = ?").get(user.id);
-        json(res, 200, { user: userSummary(freshUser, allBoosterPayload(syncAllBoosterStates(db, freshUser), !!freshUser.battle_pass_active), progression), cards: packCardsFromDb(db, user.id), unreadCount });
+        await economy.settleExpiredAuctions();
+        const { count: unreadCount } = await db.get("SELECT COUNT(*) AS count FROM notifications WHERE user_id = ? AND read_at IS NULL", user.id);
+        const freshUser = await db.get("SELECT * FROM users WHERE id = ?", user.id);
+        json(res, 200, { user: await userSummaryWithBooster(db, freshUser, progression), cards: await packCardsFromDb(db, user.id), unreadCount });
         return true;
       }
 
       const user = await authenticate(req);
       if (method === "GET" && path === "/api/activity/drops") {
-        const cardRows = db.prepare(`
+        const cardRows = await db.all(`
           SELECT c.asset_id, c.card_json, c.created_at, u.username
           FROM cards c
           JOIN users u ON u.id = c.owner_id
           ORDER BY c.created_at DESC
           LIMIT 30
-        `).all();
-        const packRows = db.prepare(`
+        `);
+        const packRows = await db.all(`
           SELECT p.id, p.cards_json, p.created_at, u.username
           FROM packs p
           JOIN users u ON u.id = p.owner_id
           ORDER BY p.created_at DESC
           LIMIT 10
-        `).all();
+        `);
         const drops = cardRows.map((row) => {
           const card = JSON.parse(row.card_json);
           return {
@@ -443,8 +467,8 @@ export function createApiHandler(db) {
         return true;
       }
       if (method === "GET" && path === "/api/booster/state") {
-        const freshUser = db.prepare("SELECT xp FROM users WHERE id = ?").get(user.id);
-        json(res, 200, { booster: allBoosterPayload(syncAllBoosterStates(db, user), !!user.battle_pass_active), progression: progression.progressionSummary(freshUser) });
+        const freshUser = await db.get("SELECT xp FROM users WHERE id = ?", user.id);
+        json(res, 200, { booster: allBoosterPayload(await syncAllBoosterStates(db, user), !!user.battle_pass_active), progression: progression.progressionSummary(freshUser) });
         return true;
       }
       if (method === "POST" && path === "/api/profile") {
@@ -462,7 +486,7 @@ export function createApiHandler(db) {
         const avatarImage = body.avatarImage === null ? "" : validAvatarImage(body.avatarImage ?? current.avatarImage);
         if (!displayName || !THEME_IDS.has(theme) || requestedFeaturedCardIds.some((id) => typeof id !== "string")) throw new HttpError(400, "Le profil, le thème ou les cartes à la une sont invalides.");
         if (avatarId && !AVATAR_IDS.has(avatarId)) throw new HttpError(400, "Choisissez une photo de profil valide.");
-        const owned = new Set(db.prepare("SELECT asset_id FROM cards WHERE owner_id = ?").all(user.id).map((row) => row.asset_id));
+        const owned = new Set((await db.all("SELECT asset_id FROM cards WHERE owner_id = ?", user.id)).map((row) => row.asset_id));
         if (ownsFeaturedUpdate && (new Set(requestedFeaturedCardIds).size !== requestedFeaturedCardIds.length || requestedFeaturedCardIds.some((id) => !owned.has(id)))) {
           throw new HttpError(400, "La vitrine ne peut contenir que vos cartes.");
         }
@@ -470,7 +494,7 @@ export function createApiHandler(db) {
           ? requestedFeaturedCardIds
           : requestedFeaturedCardIds.filter((id) => owned.has(id));
         const profile = { ...current, displayName, featuredCardIds, theme, avatarId, avatarImage };
-        db.prepare("UPDATE users SET profile_json = ? WHERE id = ?").run(JSON.stringify(profile), user.id);
+        await db.run("UPDATE users SET profile_json = ? WHERE id = ?", JSON.stringify(profile), user.id);
         json(res, 200, { profile });
         return true;
       }
@@ -493,19 +517,21 @@ export function createApiHandler(db) {
         const displayName = typeof profileInput.displayName === "string" && profileInput.displayName.trim()
           ? profileInput.displayName.trim().slice(0, 32)
           : user.username;
-        withTransaction(db, () => {
-          const insert = db.prepare("INSERT INTO cards (asset_id, owner_id, card_json, state, created_at) VALUES (?, ?, ?, 'legacy', ?)");
+        await withTransaction(db, async () => {
+          const live = await db.get("SELECT legacy_imported, profile_json FROM users WHERE id = ?", user.id);
+          if (live.legacy_imported) throw new HttpError(409, "Les anciennes données ont déjà été importées.");
           const featuredCardIds = [];
-          for (const card of cards) {
+          const imported = cards.map((card) => {
             const assetId = randomUUID();
-            insert.run(assetId, user.id, JSON.stringify({ ...card, assetId }), card.collectedAt || new Date().toISOString());
             if (Array.isArray(profileInput.featuredCardIds) && profileInput.featuredCardIds.includes(card.id) && featuredCardIds.length < 4) {
               featuredCardIds.push(assetId);
             }
-          }
-          const currentProfile = JSON.parse(user.profile_json);
-          db.prepare("UPDATE users SET legacy_imported = 1, profile_json = ? WHERE id = ?")
-            .run(JSON.stringify({ ...currentProfile, displayName, featuredCardIds, theme: THEME_IDS.has(profileInput.theme) ? profileInput.theme : currentProfile.theme || DEFAULT_THEME_ID }), user.id);
+            return { ...card, assetId };
+          });
+          await insertCards(db, user.id, imported, "legacy");
+          const currentProfile = JSON.parse(live.profile_json);
+          await db.run("UPDATE users SET legacy_imported = 1, profile_json = ? WHERE id = ?",
+            JSON.stringify({ ...currentProfile, displayName, featuredCardIds, theme: THEME_IDS.has(profileInput.theme) ? profileInput.theme : currentProfile.theme || DEFAULT_THEME_ID }), user.id);
         });
         json(res, 200, { imported: cards.length });
         return true;
@@ -536,215 +562,214 @@ export function createApiHandler(db) {
 
       const packCollectMatch = path.match(/^\/api\/packs\/([0-9a-f-]{36})\/collect$/i);
       if (method === "POST" && packCollectMatch) {
-        const pack = db.prepare("SELECT cards_json FROM packs WHERE id = ? AND owner_id = ?").get(packCollectMatch[1], user.id);
-        if (!pack) throw new HttpError(404, "Ce tirage n’est plus disponible.");
-        const cards = JSON.parse(pack.cards_json);
-        withTransaction(db, () => {
-          const insert = db.prepare("INSERT INTO cards (asset_id, owner_id, card_json, created_at) VALUES (?, ?, ?, ?)");
-          for (const card of cards) {
-            const assetId = randomUUID();
-            insert.run(assetId, user.id, JSON.stringify({ ...card, assetId }), card.collectedAt || new Date().toISOString());
-          }
-          db.prepare("DELETE FROM packs WHERE id = ? AND owner_id = ?").run(packCollectMatch[1], user.id);
+        const cards = await withTransaction(db, async () => {
+          const pack = await db.get("SELECT cards_json FROM packs WHERE id = ? AND owner_id = ?", packCollectMatch[1], user.id);
+          if (!pack) throw new HttpError(404, "Ce tirage n’est plus disponible.");
+          const packCards = JSON.parse(pack.cards_json);
+          await insertCards(db, user.id, packCards.map((card) => ({ ...card, assetId: randomUUID() })));
+          await db.run("DELETE FROM packs WHERE id = ? AND owner_id = ?", packCollectMatch[1], user.id);
+          return packCards;
         });
         const totalXp = cards.reduce((sum, card) => sum + (XP_BY_RARITY[card.rarity] || XP_PER_COLLECTED_CARD), 0);
-        progression.grantXp(user.id, totalXp);
-        json(res, 200, { cards: packCardsFromDb(db, user.id), collectedCount: cards.length });
+        await progression.grantXp(user.id, totalXp);
+        json(res, 200, { cards: await packCardsFromDb(db, user.id), collectedCount: cards.length });
         return true;
       }
 
       const packDiscardMatch = path.match(/^\/api\/packs\/([0-9a-f-]{36})$/i);
       if (method === "DELETE" && packDiscardMatch) {
-        db.prepare("DELETE FROM packs WHERE id = ? AND owner_id = ?").run(packDiscardMatch[1], user.id);
+        await db.run("DELETE FROM packs WHERE id = ? AND owner_id = ?", packDiscardMatch[1], user.id);
         json(res, 200, { ok: true });
         return true;
       }
 
       if (method === "GET" && path === "/api/market/auctions") {
-        json(res, 200, { auctions: economy.listAuctions(user.id) });
+        json(res, 200, { auctions: await economy.listAuctions(user.id) });
         return true;
       }
       if (method === "POST" && path === "/api/market/auctions") {
         const body = await readJson(req);
-        json(res, 201, economy.createAuction(user.id, body.assetId, body.startPrice, body.durationHours));
+        json(res, 201, await economy.createAuction(user.id, body.assetId, body.startPrice, body.durationHours));
         return true;
       }
       const bidMatch = path.match(/^\/api\/market\/auctions\/([0-9a-f-]{36})\/bid$/i);
       if (method === "POST" && bidMatch) {
         const body = await readJson(req);
-        json(res, 200, economy.placeBid(user.id, bidMatch[1], body.amount));
+        json(res, 200, await economy.placeBid(user.id, bidMatch[1], body.amount));
         return true;
       }
       const cancelAuctionMatch = path.match(/^\/api\/market\/auctions\/([0-9a-f-]{36})$/i);
       if (method === "DELETE" && cancelAuctionMatch) {
-        json(res, 200, economy.cancelAuction(user.id, cancelAuctionMatch[1]));
+        json(res, 200, await economy.cancelAuction(user.id, cancelAuctionMatch[1]));
         return true;
       }
       if (method === "POST" && path === "/api/cards/sell") {
         const body = await readJson(req);
-        json(res, 200, economy.sellCards(user.id, body.assetIds));
+        json(res, 200, await economy.sellCards(user.id, body.assetIds));
         return true;
       }
       const sellMatch = path.match(/^\/api\/cards\/([0-9a-f-]{36})\/sell$/i);
       if (method === "POST" && sellMatch) {
-        json(res, 200, economy.sellCard(user.id, sellMatch[1]));
+        json(res, 200, await economy.sellCard(user.id, sellMatch[1]));
         return true;
       }
 
       if (method === "GET" && path === "/api/friends") {
-        json(res, 200, social.listFriends(user.id));
+        json(res, 200, await social.listFriends(user.id));
         return true;
       }
       const friendProfileMatch = path.match(/^\/api\/friends\/([1-9]\d*)\/profile$/);
       if (method === "GET" && friendProfileMatch) {
-        json(res, 200, { profile: social.friendProfile(user.id, Number(friendProfileMatch[1])) });
+        json(res, 200, { profile: await social.friendProfile(user.id, Number(friendProfileMatch[1])) });
         return true;
       }
       if (method === "GET" && path === "/api/guild/leaderboard") {
-        json(res, 200, { leaderboard: social.friendLeaderboard(user.id) });
+        json(res, 200, { leaderboard: await social.friendLeaderboard(user.id) });
         return true;
       }
       const friendCardsMatch = path.match(/^\/api\/friends\/([0-9]+)\/cards$/);
       if (method === "GET" && friendCardsMatch) {
-        json(res, 200, { cards: social.friendCards(user.id, Number(friendCardsMatch[1])) });
+        json(res, 200, { cards: await social.friendCards(user.id, Number(friendCardsMatch[1])) });
         return true;
       }
       if (method === "POST" && path === "/api/friends/requests") {
         const body = await readJson(req);
-        json(res, 201, social.addFriend(user.id, body.username));
+        json(res, 201, await social.addFriend(user.id, body.username));
         return true;
       }
       const friendRequestMatch = path.match(/^\/api\/friends\/requests\/([0-9a-f-]{36})\/(accept|decline)$/i);
       if (method === "POST" && friendRequestMatch) {
-        json(res, 200, social.respondFriend(user.id, friendRequestMatch[1], friendRequestMatch[2] === "accept"));
+        json(res, 200, await social.respondFriend(user.id, friendRequestMatch[1], friendRequestMatch[2] === "accept"));
         return true;
       }
 
       if (method === "GET" && path === "/api/trades") {
-        json(res, 200, { trades: social.listTrades(user.id), friends: social.listFriends(user.id).friends, serverNow: Date.now() });
+        const trades = await social.listTrades(user.id);
+        const { friends } = await social.listFriends(user.id);
+        json(res, 200, { trades, friends, serverNow: Date.now() });
         return true;
       }
       if (method === "POST" && path === "/api/trades") {
         const body = await readJson(req);
-        json(res, 201, social.createTrade(user.id, body));
+        json(res, 201, await social.createTrade(user.id, body));
         return true;
       }
       const tradeItemsMatch = path.match(/^\/api\/trades\/([0-9a-f-]{36})\/items$/i);
       if (method === "POST" && tradeItemsMatch) {
         const body = await readJson(req);
-        json(res, 200, social.updateTradeItems(user.id, tradeItemsMatch[1], body.assetIds));
+        json(res, 200, await social.updateTradeItems(user.id, tradeItemsMatch[1], body.assetIds));
         return true;
       }
       const tradeReadyMatch = path.match(/^\/api\/trades\/([0-9a-f-]{36})\/ready$/i);
       if (method === "POST" && tradeReadyMatch) {
         const body = await readJson(req);
         if (typeof body.ready !== "boolean") throw new HttpError(400, "La confirmation doit être vraie ou fausse.");
-        json(res, 200, { ...social.setTradeReady(user.id, tradeReadyMatch[1], body.ready), serverNow: Date.now() });
+        json(res, 200, { ...await social.setTradeReady(user.id, tradeReadyMatch[1], body.ready), serverNow: Date.now() });
         return true;
       }
       const tradeResponseMatch = path.match(/^\/api\/trades\/([0-9a-f-]{36})\/(accept|decline|cancel)$/i);
       if (method === "POST" && tradeResponseMatch) {
         const [, tradeId, action] = tradeResponseMatch;
         const result = action === "cancel"
-          ? social.cancelTrade(user.id, tradeId)
-          : social.respondTrade(user.id, tradeId, action === "accept");
+          ? await social.cancelTrade(user.id, tradeId)
+          : await social.respondTrade(user.id, tradeId, action === "accept");
         json(res, 200, result);
         return true;
       }
 
       if (method === "GET" && path === "/api/battles") {
-        json(res, 200, social.listBattles(user.id));
+        json(res, 200, await social.listBattles(user.id));
         return true;
       }
       if (method === "POST" && path === "/api/battles") {
         const body = await readJson(req);
-        json(res, 201, social.createBattle(user.id, body));
+        json(res, 201, await social.createBattle(user.id, body));
         return true;
       }
       const battleResponseMatch = path.match(/^\/api\/battles\/([0-9a-f-]{36})\/(accept|decline)$/i);
       if (method === "POST" && battleResponseMatch) {
         const [, battleId, action] = battleResponseMatch;
-        json(res, 200, social.respondBattle(user.id, battleId, action === "accept"));
+        json(res, 200, await social.respondBattle(user.id, battleId, action === "accept"));
         return true;
       }
       const battleCancelMatch = path.match(/^\/api\/battles\/([0-9a-f-]{36})\/cancel$/i);
       if (method === "POST" && battleCancelMatch) {
-        json(res, 200, social.cancelBattle(user.id, battleCancelMatch[1]));
+        json(res, 200, await social.cancelBattle(user.id, battleCancelMatch[1]));
         return true;
       }
       const battleForfeitMatch = path.match(/^\/api\/battles\/([0-9a-f-]{36})\/forfeit$/i);
       if (method === "POST" && battleForfeitMatch) {
-        json(res, 200, social.forfeitBattle(user.id, battleForfeitMatch[1]));
+        json(res, 200, await social.forfeitBattle(user.id, battleForfeitMatch[1]));
         return true;
       }
       const battleDeckMatch = path.match(/^\/api\/battles\/([0-9a-f-]{36})\/deck$/i);
       if (method === "POST" && battleDeckMatch) {
         const body = await readJson(req);
-        json(res, 200, social.setBattleDeck(user.id, battleDeckMatch[1], body.assetIds));
+        json(res, 200, await social.setBattleDeck(user.id, battleDeckMatch[1], body.assetIds));
         return true;
       }
       const battleAttackMatch = path.match(/^\/api\/battles\/([0-9a-f-]{36})\/attack-card$/i);
       if (method === "POST" && battleAttackMatch) {
         const body = await readJson(req);
-        json(res, 200, social.selectBattleAttackCard(user.id, battleAttackMatch[1], body.assetId));
+        json(res, 200, await social.selectBattleAttackCard(user.id, battleAttackMatch[1], body.assetId));
         return true;
       }
       const battleAnswerMatch = path.match(/^\/api\/battles\/([0-9a-f-]{36})\/answer$/i);
       if (method === "POST" && battleAnswerMatch) {
         const body = await readJson(req);
-        json(res, 200, social.answerBattle(user.id, battleAnswerMatch[1], body.questionId, body.answerIndex));
+        json(res, 200, await social.answerBattle(user.id, battleAnswerMatch[1], body.questionId, body.answerIndex));
         return true;
       }
 
       if (method === "GET" && path === "/api/risk-duels") {
-        json(res, 200, riskDuel.listRiskDuels(user.id));
+        json(res, 200, await riskDuel.listRiskDuels(user.id));
         return true;
       }
       if (method === "POST" && path === "/api/risk-duels") {
         const body = await readJson(req);
-        json(res, 201, riskDuel.createRiskDuel(user.id, body));
+        json(res, 201, await riskDuel.createRiskDuel(user.id, body));
         return true;
       }
       const riskDuelResponseMatch = path.match(/^\/api\/risk-duels\/([0-9a-f-]{36})\/(accept|decline)$/i);
       if (method === "POST" && riskDuelResponseMatch) {
         const [, riskDuelId, action] = riskDuelResponseMatch;
-        json(res, 200, riskDuel.respondRiskDuel(user.id, riskDuelId, action === "accept"));
+        json(res, 200, await riskDuel.respondRiskDuel(user.id, riskDuelId, action === "accept"));
         return true;
       }
       const riskDuelCancelMatch = path.match(/^\/api\/risk-duels\/([0-9a-f-]{36})\/cancel$/i);
       if (method === "POST" && riskDuelCancelMatch) {
-        json(res, 200, riskDuel.cancelRiskDuel(user.id, riskDuelCancelMatch[1]));
+        json(res, 200, await riskDuel.cancelRiskDuel(user.id, riskDuelCancelMatch[1]));
         return true;
       }
       const riskDuelForfeitMatch = path.match(/^\/api\/risk-duels\/([0-9a-f-]{36})\/forfeit$/i);
       if (method === "POST" && riskDuelForfeitMatch) {
-        json(res, 200, riskDuel.forfeitRiskDuel(user.id, riskDuelForfeitMatch[1]));
+        json(res, 200, await riskDuel.forfeitRiskDuel(user.id, riskDuelForfeitMatch[1]));
         return true;
       }
       const riskDuelCardMatch = path.match(/^\/api\/risk-duels\/([0-9a-f-]{36})\/card$/i);
       if (method === "POST" && riskDuelCardMatch) {
         const body = await readJson(req);
-        json(res, 200, riskDuel.setRiskDuelCard(user.id, riskDuelCardMatch[1], body.assetId));
+        json(res, 200, await riskDuel.setRiskDuelCard(user.id, riskDuelCardMatch[1], body.assetId));
         return true;
       }
       const riskDuelAttackMatch = path.match(/^\/api\/risk-duels\/([0-9a-f-]{36})\/attack$/i);
       if (method === "POST" && riskDuelAttackMatch) {
         const body = await readJson(req);
-        json(res, 200, riskDuel.attackRiskDuel(user.id, riskDuelAttackMatch[1], body.percent));
+        json(res, 200, await riskDuel.attackRiskDuel(user.id, riskDuelAttackMatch[1], body.percent));
         return true;
       }
 
       if (method === "GET" && path === "/api/notifications") {
-        json(res, 200, { notifications: social.listNotifications(user.id) });
+        json(res, 200, { notifications: await social.listNotifications(user.id) });
         return true;
       }
       if (method === "POST" && path === "/api/notifications/read-all") {
-        json(res, 200, social.markAllNotificationsRead(user.id));
+        json(res, 200, await social.markAllNotificationsRead(user.id));
         return true;
       }
       const notificationMatch = path.match(/^\/api\/notifications\/([0-9a-f-]{36})\/read$/i);
       if (method === "POST" && notificationMatch) {
-        json(res, 200, social.markNotificationRead(user.id, notificationMatch[1]));
+        json(res, 200, await social.markNotificationRead(user.id, notificationMatch[1]));
         return true;
       }
 
@@ -753,7 +778,7 @@ export function createApiHandler(db) {
         return true;
       }
       if (method === "GET" && path === "/api/shop/pending") {
-        json(res, 200, { pending: shop.listPendingPurchases(user) });
+        json(res, 200, { pending: await shop.listPendingPurchases(user) });
         return true;
       }
       if (method === "POST" && path === "/api/shop/checkout") {
@@ -764,10 +789,10 @@ export function createApiHandler(db) {
       }
       if (method === "GET" && path === "/api/shop/verify") {
         const result = await shop.verifyCheckout(user, url.searchParams.get("session_id"));
-        const freshUser = db.prepare("SELECT * FROM users WHERE id = ?").get(user.id);
+        const freshUser = await db.get("SELECT * FROM users WHERE id = ?", user.id);
         json(res, 200, {
           ...result,
-          user: userSummary(freshUser, allBoosterPayload(syncAllBoosterStates(db, freshUser), !!freshUser.battle_pass_active), progression),
+          user: await userSummaryWithBooster(db, freshUser, progression),
         });
         return true;
       }
@@ -790,9 +815,9 @@ export function createApiHandler(db) {
     }
   }
 
-  handle.maintenance = () => {
-    economy.settleExpiredAuctions();
-    social.settleActiveBattles();
+  handle.maintenance = async () => {
+    await economy.settleExpiredAuctions();
+    await social.settleActiveBattles();
   };
   return handle;
 }

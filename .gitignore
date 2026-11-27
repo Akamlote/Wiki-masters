@@ -5,3 +5,4 @@ data/*.sqlite-shm
 data/*.sqlite-wal
 .env
 .env.local
+data/pglite/

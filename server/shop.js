@@ -44,10 +44,10 @@ export function createShop(db, { loadStripe = defaultLoadStripe } = {}) {
   }
 
   function listPendingPurchases(user) {
-    return db.prepare(`
-      SELECT stripe_session_id AS sessionId, kind, item_id AS itemId, created_at AS createdAt
+    return db.all(`
+      SELECT stripe_session_id AS "sessionId", kind, item_id AS "itemId", created_at AS "createdAt"
       FROM shop_purchases WHERE user_id = ? AND status = 'pending' ORDER BY created_at DESC LIMIT 5
-    `).all(user.id);
+    `, user.id);
   }
 
   async function createCheckoutSession(user, origin, kind, itemId) {
@@ -87,16 +87,16 @@ export function createShop(db, { loadStripe = defaultLoadStripe } = {}) {
     } catch (error) {
       throw new HttpError(502, `Stripe n’a pas pu créer la session de paiement de la boutique : ${error.message}`);
     }
-    db.prepare(`
+    await db.run(`
       INSERT INTO shop_purchases (id, user_id, kind, item_id, stripe_session_id, amount_cents, currency, coins_awarded, status, created_at)
       VALUES (?, ?, ?, ?, ?, ?, 'eur', ?, 'pending', ?)
-    `).run(purchaseId, user.id, kind, itemId, session.id, item.priceCents, item.coinsAwarded, new Date().toISOString());
+    `, purchaseId, user.id, kind, itemId, session.id, item.priceCents, item.coinsAwarded, new Date().toISOString());
     return { url: session.url };
   }
 
   async function verifyCheckout(user, sessionId) {
     if (typeof sessionId !== "string" || !sessionId) throw new HttpError(400, "Identifiant de session de paiement de la boutique manquant.");
-    const purchase = db.prepare("SELECT * FROM shop_purchases WHERE stripe_session_id = ? AND user_id = ?").get(sessionId, user.id);
+    const purchase = await db.get("SELECT * FROM shop_purchases WHERE stripe_session_id = ? AND user_id = ?", sessionId, user.id);
     if (!purchase) throw new HttpError(404, "Cet achat de la boutique n’a pas été trouvé pour ce compte.");
     if (purchase.status === "paid") {
       return { alreadyProcessed: true, kind: purchase.kind, coinsAwarded: purchase.coins_awarded };
@@ -114,15 +114,15 @@ export function createShop(db, { loadStripe = defaultLoadStripe } = {}) {
     if (session.payment_status !== "paid") {
       throw new HttpError(402, "Le paiement de la boutique n’a pas encore été confirmé par Stripe. Si le montant a été prélevé, patientez puis réessayez.");
     }
-    withTransaction(db, () => {
-      const live = db.prepare("SELECT * FROM shop_purchases WHERE id = ? AND status = 'pending'").get(purchase.id);
+    await withTransaction(db, async () => {
+      const live = await db.get("SELECT * FROM shop_purchases WHERE id = ? AND status = 'pending'", purchase.id);
       if (!live) return;
       if (live.kind === "coins") {
-        db.prepare("UPDATE users SET coins = coins + ? WHERE id = ?").run(live.coins_awarded, user.id);
+        await db.run("UPDATE users SET coins = coins + ? WHERE id = ?", live.coins_awarded, user.id);
       } else if (live.kind === "battlepass") {
-        db.prepare("UPDATE users SET battle_pass_active = 1 WHERE id = ?").run(user.id);
+        await db.run("UPDATE users SET battle_pass_active = 1 WHERE id = ?", user.id);
       }
-      db.prepare("UPDATE shop_purchases SET status = 'paid', completed_at = ? WHERE id = ?").run(new Date().toISOString(), live.id);
+      await db.run("UPDATE shop_purchases SET status = 'paid', completed_at = ? WHERE id = ?", new Date().toISOString(), live.id);
     });
     return { alreadyProcessed: false, kind: purchase.kind, coinsAwarded: purchase.coins_awarded };
   }

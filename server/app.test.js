@@ -5,7 +5,7 @@ import test from "node:test";
 import { createApiHandler } from "./app.js";
 import { openDatabase } from "./db.js";
 
-function addCard(db, ownerId, title) {
+async function addCard(db, ownerId, title) {
   const assetId = randomUUID();
   const card = {
     id: `enwiki:${title.replaceAll(" ", "_")}`,
@@ -17,20 +17,19 @@ function addCard(db, ownerId, title) {
     defense: 10000,
     power: 12000,
   };
-  db.prepare("INSERT INTO cards (asset_id, owner_id, card_json, created_at) VALUES (?, ?, ?, ?)")
-    .run(assetId, ownerId, JSON.stringify(card), new Date().toISOString());
+  await db.run("INSERT INTO cards (asset_id, owner_id, card_json, created_at) VALUES (?, ?, ?, ?)", assetId, ownerId, JSON.stringify(card), new Date().toISOString());
   return assetId;
 }
 
-function updateCardExtract(db, assetId, extract) {
-  const row = db.prepare("SELECT card_json FROM cards WHERE asset_id = ?").get(assetId);
+async function updateCardExtract(db, assetId, extract) {
+  const row = await db.get("SELECT card_json FROM cards WHERE asset_id = ?", assetId);
   const card = JSON.parse(row.card_json);
   card.extract = extract;
-  db.prepare("UPDATE cards SET card_json = ? WHERE asset_id = ?").run(JSON.stringify(card), assetId);
+  await db.run("UPDATE cards SET card_json = ? WHERE asset_id = ?", JSON.stringify(card), assetId);
 }
 
 test("authenticated API supports wallet auctions, friends, secure trades, and logout", async (t) => {
-  const db = openDatabase(":memory:");
+  const db = await openDatabase(":memory:");
   const handleApi = createApiHandler(db);
   const server = createServer((req, res) => handleApi(req, res));
   await new Promise((resolve, reject) => {
@@ -55,7 +54,7 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
     globalThis.fetch = originalFetch;
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
-    db.close();
+    await db.close();
   });
   const baseUrl = `http://127.0.0.1:${server.address().port}/api`;
   const localOrigin = new URL(baseUrl).origin;
@@ -105,7 +104,7 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
     ...themeUpdate.payload.profile,
     featuredCardIds: [randomUUID()],
   };
-  db.prepare("UPDATE users SET profile_json = ? WHERE id = ?").run(JSON.stringify(profileWithStaleShowcase), seller.user.id);
+  await db.run("UPDATE users SET profile_json = ? WHERE id = ?", JSON.stringify(profileWithStaleShowcase), seller.user.id);
   const themeUpdateWithStaleShowcase = await request("/profile", {
     method: "POST",
     cookie: seller.cookie,
@@ -151,8 +150,7 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
     rarity: "exotic",
     imageUrl: "https://example.test/uncollected.jpg",
   };
-  db.prepare("INSERT INTO packs (id, owner_id, cards_json, created_at) VALUES (?, ?, ?, ?)")
-    .run("recent-uncollected-pack", bidder.user.id, JSON.stringify([uncollectedCard]), new Date().toISOString());
+  await db.run("INSERT INTO packs (id, owner_id, cards_json, created_at) VALUES (?, ?, ?, ?)", "recent-uncollected-pack", bidder.user.id, JSON.stringify([uncollectedCard]), new Date().toISOString());
   const secureLogin = await request("/auth/login", {
     method: "POST",
     origin: localOrigin.replace("http:", "https:"),
@@ -160,8 +158,8 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
   });
   assert.equal(secureLogin.response.status, 200);
   assert.match(secureLogin.response.headers.get("set-cookie"), /;\s*Secure(?:;|$)/);
-  const auctionCardId = addCard(db, seller.user.id, "Auction asset");
-  const saleCardId = addCard(db, seller.user.id, "Sale asset");
+  const auctionCardId = await addCard(db, seller.user.id, "Auction asset");
+  const saleCardId = await addCard(db, seller.user.id, "Sale asset");
   const recentDrops = await request("/activity/drops", { cookie: bidder.cookie });
   assert.equal(recentDrops.response.status, 200);
   assert.deepEqual(
@@ -173,8 +171,8 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
     ],
   );
   assert.equal("email" in recentDrops.payload.drops[0], false);
-  db.prepare("DELETE FROM packs WHERE id = ?").run("recent-uncollected-pack");
-  db.prepare("UPDATE users SET coins = 100 WHERE id = ?").run(bidder.user.id);
+  await db.run("DELETE FROM packs WHERE id = ?", "recent-uncollected-pack");
+  await db.run("UPDATE users SET coins = 100 WHERE id = ?", bidder.user.id);
 
   const listing = await request("/market/auctions", {
     method: "POST",
@@ -207,8 +205,8 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
   });
   assert.equal(sale.response.status, 200);
   assert.equal(sale.payload.coins, 1);
-  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM cards WHERE asset_id = ?").get(saleCardId).count, 0);
-  const secondSaleCardId = addCard(db, seller.user.id, "Second sale asset");
+  assert.equal((await db.get("SELECT COUNT(*) AS count FROM cards WHERE asset_id = ?", saleCardId)).count, 0);
+  const secondSaleCardId = await addCard(db, seller.user.id, "Second sale asset");
   const batchSale = await request("/cards/sell", {
     method: "POST",
     cookie: seller.cookie,
@@ -218,10 +216,10 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
   assert.equal(batchSale.payload.soldCount, 1);
   assert.equal(batchSale.payload.coins, 2);
 
-  const friendCardId = addCard(db, seller.user.id, "Trade offer asset");
-  const extraOfferCardId = addCard(db, seller.user.id, "Second trade offer asset");
-  const requestedCardId = addCard(db, bidder.user.id, "Trade requested asset");
-  const extraRequestCardId = addCard(db, bidder.user.id, "Second trade requested asset");
+  const friendCardId = await addCard(db, seller.user.id, "Trade offer asset");
+  const extraOfferCardId = await addCard(db, seller.user.id, "Second trade offer asset");
+  const requestedCardId = await addCard(db, bidder.user.id, "Trade requested asset");
+  const extraRequestCardId = await addCard(db, bidder.user.id, "Second trade requested asset");
   const friendRequest = await request("/friends/requests", {
     method: "POST",
     cookie: seller.cookie,
@@ -257,14 +255,14 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
   const receivedInvite = await request("/trades", { cookie: bidder.cookie });
   assert.equal(receivedInvite.payload.trades.some((item) => item.id === trade.payload.id && item.isIncoming), true);
   assert.equal(receivedInvite.payload.trades.find((item) => item.id === trade.payload.id).offerCards.length, 0);
-  assert.equal(db.prepare("SELECT state FROM cards WHERE asset_id = ?").get(friendCardId).state, "owned");
-  assert.equal(db.prepare("SELECT state FROM cards WHERE asset_id = ?").get(requestedCardId).state, "owned");
+  assert.equal((await db.get("SELECT state FROM cards WHERE asset_id = ?", friendCardId)).state, "owned");
+  assert.equal((await db.get("SELECT state FROM cards WHERE asset_id = ?", requestedCardId)).state, "owned");
   const inviteNotifications = await request("/notifications", { cookie: bidder.cookie });
   const tradeOfferNotification = inviteNotifications.payload.notifications.find((item) => item.kind === "trade_offer" && item.data.tradeId === trade.payload.id);
   assert.ok(tradeOfferNotification);
   assert.equal(tradeOfferNotification.actionValid, true);
-  assert.equal(db.prepare("SELECT state FROM cards WHERE asset_id = ?").get(friendCardId).state, "owned");
-  assert.equal(db.prepare("SELECT state FROM cards WHERE asset_id = ?").get(requestedCardId).state, "owned");
+  assert.equal((await db.get("SELECT state FROM cards WHERE asset_id = ?", friendCardId)).state, "owned");
+  assert.equal((await db.get("SELECT state FROM cards WHERE asset_id = ?", requestedCardId)).state, "owned");
   const acceptedTrade = await request(`/trades/${trade.payload.id}/accept`, {
     method: "POST",
     cookie: bidder.cookie,
@@ -315,16 +313,16 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
   assert.equal(bidderReady.response.status, 200);
   assert.ok(bidderReady.payload.countdownEndsAt > bidderReady.payload.serverNow);
   assert.ok(bidderReady.payload.countdownEndsAt <= bidderReady.payload.serverNow + 5000);
-  db.prepare("UPDATE trades SET countdown_ends_at = 0 WHERE id = ?").run(trade.payload.id);
+  await db.run("UPDATE trades SET countdown_ends_at = 0 WHERE id = ?", trade.payload.id);
   await request("/trades", { cookie: seller.cookie });
-  assert.equal(db.prepare("SELECT owner_id FROM cards WHERE asset_id = ?").get(friendCardId).owner_id, bidder.user.id);
-  assert.equal(db.prepare("SELECT owner_id FROM cards WHERE asset_id = ?").get(extraOfferCardId).owner_id, bidder.user.id);
-  assert.equal(db.prepare("SELECT owner_id FROM cards WHERE asset_id = ?").get(requestedCardId).owner_id, seller.user.id);
-  assert.equal(db.prepare("SELECT owner_id FROM cards WHERE asset_id = ?").get(extraRequestCardId).owner_id, seller.user.id);
+  assert.equal((await db.get("SELECT owner_id FROM cards WHERE asset_id = ?", friendCardId)).owner_id, bidder.user.id);
+  assert.equal((await db.get("SELECT owner_id FROM cards WHERE asset_id = ?", extraOfferCardId)).owner_id, bidder.user.id);
+  assert.equal((await db.get("SELECT owner_id FROM cards WHERE asset_id = ?", requestedCardId)).owner_id, seller.user.id);
+  assert.equal((await db.get("SELECT owner_id FROM cards WHERE asset_id = ?", extraRequestCardId)).owner_id, seller.user.id);
 
-  const sellerBattleCards = ["Seller Battle One", "Seller Battle Two", "Seller Battle Three"].map((title) => addCard(db, seller.user.id, title));
-  const bidderBattleCards = ["Bidder Battle One", "Bidder Battle Two", "Bidder Battle Three"].map((title) => addCard(db, bidder.user.id, title));
-  updateCardExtract(db, sellerBattleCards[0], [
+  const sellerBattleCards = await Promise.all(["Seller Battle One", "Seller Battle Two", "Seller Battle Three"].map((title) => addCard(db, seller.user.id, title)));
+  const bidderBattleCards = await Promise.all(["Bidder Battle One", "Bidder Battle Two", "Bidder Battle Three"].map((title) => addCard(db, bidder.user.id, title)));
+  await updateCardExtract(db, sellerBattleCards[0], [
     "Seller Battle One est un modèle présenté en 1978.",
     "Seller Battle One a été conçu par Jean Dupont.",
     "Seller Battle One est équipé d'un moteur six cylindres.",
@@ -334,8 +332,8 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
     "Seller Battle One a accueilli une édition spéciale en 1984.",
     "Seller Battle One se distingue par sa carrosserie légère.",
   ].join(" "));
-  const sellerCoinsBeforeBattle = db.prepare("SELECT coins FROM users WHERE id = ?").get(seller.user.id).coins;
-  const bidderCoinsBeforeBattle = db.prepare("SELECT coins FROM users WHERE id = ?").get(bidder.user.id).coins;
+  const sellerCoinsBeforeBattle = (await db.get("SELECT coins FROM users WHERE id = ?", seller.user.id)).coins;
+  const bidderCoinsBeforeBattle = (await db.get("SELECT coins FROM users WHERE id = ?", bidder.user.id)).coins;
   const cancellableInvite = await request("/battles", {
     method: "POST",
     cookie: seller.cookie,
@@ -423,12 +421,11 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
   assert.equal(liveBattle.question.attackCard.title, "Seller Battle One");
   const attackerView = await request("/battles", { cookie: seller.cookie });
   const attackerQuestion = attackerView.payload.battles.find((item) => item.id === battleInvite.payload.id).question;
-  const storedInitialQuestion = JSON.parse(db.prepare("SELECT current_question_json FROM battles WHERE id = ?")
-    .get(battleInvite.payload.id).current_question_json);
+  const storedInitialQuestion = JSON.parse((await db.get("SELECT current_question_json FROM battles WHERE id = ?", battleInvite.payload.id)).current_question_json);
   assert.equal(storedInitialQuestion.quizVersion, 14);
   assert.equal("correctIndex" in attackerQuestion, false);
   assert.equal("attackCard" in attackerQuestion, false);
-  db.prepare("UPDATE battles SET current_question_json = ? WHERE id = ?").run(JSON.stringify({
+  await db.run("UPDATE battles SET current_question_json = ? WHERE id = ?", JSON.stringify({
     ...storedInitialQuestion,
     quizVersion: 2,
     prompt: "Quel fait est vrai à propos de ce sujet ?",
@@ -436,8 +433,7 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
   const refreshedQuiz = await request("/battles", { cookie: bidder.cookie });
   const refreshedQuestion = refreshedQuiz.payload.battles.find((item) => item.id === battleInvite.payload.id).question;
   assert.notEqual(refreshedQuestion.prompt, "Quel fait est vrai à propos de ce sujet ?");
-  assert.equal(JSON.parse(db.prepare("SELECT current_question_json FROM battles WHERE id = ?")
-    .get(battleInvite.payload.id).current_question_json).quizVersion, 14);
+  assert.equal(JSON.parse((await db.get("SELECT current_question_json FROM battles WHERE id = ?", battleInvite.payload.id)).current_question_json).quizVersion, 14);
   liveBattle = refreshedQuiz.payload.battles.find((item) => item.id === battleInvite.payload.id);
   const attackerAnswer = await request(`/battles/${battleInvite.payload.id}/answer`, {
     method: "POST",
@@ -445,8 +441,7 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
     body: { questionId: liveBattle.question.id, answerIndex: 0 },
   });
   assert.equal(attackerAnswer.response.status, 400);
-  const storedWrongTestQuestion = JSON.parse(db.prepare("SELECT current_question_json FROM battles WHERE id = ?")
-    .get(battleInvite.payload.id).current_question_json);
+  const storedWrongTestQuestion = JSON.parse((await db.get("SELECT current_question_json FROM battles WHERE id = ?", battleInvite.payload.id)).current_question_json);
   const wrongIndex = (storedWrongTestQuestion.correctIndex + 1) % liveBattle.question.options.length;
   const wrongAnswer = await request(`/battles/${battleInvite.payload.id}/answer`, {
     method: "POST",
@@ -459,7 +454,7 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
   assert.equal(wrongAnswer.payload.answerReveal.correctIndex, storedWrongTestQuestion.correctIndex);
   assert.equal(wrongAnswer.payload.answerReveal.damage, wrongAnswer.payload.battle.log[0].damage);
   assert.ok(wrongAnswer.payload.battle.hitPoints[bidder.user.id] < liveBattle.hitPoints[bidder.user.id]);
-  db.prepare("UPDATE battles SET question_started_at = 0 WHERE id = ?").run(battleInvite.payload.id);
+  await db.run("UPDATE battles SET question_started_at = 0 WHERE id = ?", battleInvite.payload.id);
   const timeoutAnswer = await request(`/battles/${battleInvite.payload.id}/answer`, {
     method: "POST",
     cookie: bidder.cookie,
@@ -481,8 +476,8 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
     if (!liveBattle.question) {
       const attackCards = turnIndex % 2 === 0 ? sellerBattleCards : bidderBattleCards;
       if (turnIndex === 1) {
-        db.prepare("UPDATE battles SET attack_selection_started_at = 0 WHERE id = ?").run(battleInvite.payload.id);
-        handleApi.maintenance();
+        await db.run("UPDATE battles SET attack_selection_started_at = 0 WHERE id = ?", battleInvite.payload.id);
+        await handleApi.maintenance();
       } else {
         const attackChoice = await request(`/battles/${battleInvite.payload.id}/attack-card`, {
           method: "POST",
@@ -496,8 +491,7 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
       if (turnIndex === 1) assert.equal(liveBattle.question.attackCard.title, "Bidder Battle One");
     }
     const attackerTitle = liveBattle.question.attackCard.title;
-    const storedQuestion = JSON.parse(db.prepare("SELECT current_question_json FROM battles WHERE id = ?")
-      .get(battleInvite.payload.id).current_question_json);
+    const storedQuestion = JSON.parse((await db.get("SELECT current_question_json FROM battles WHERE id = ?", battleInvite.payload.id)).current_question_json);
     assert.equal(liveBattle.question.sourceTitle, attackerTitle);
     const hpBeforeAnswer = liveBattle.hitPoints[liveBattle.myId];
     const answer = await request(`/battles/${battleInvite.payload.id}/answer`, {
@@ -537,15 +531,15 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
   assert.ok(liveBattle.winnerId === seller.user.id || liveBattle.winnerId === bidder.user.id);
   assert.ok(liveBattle.points[liveBattle.winnerId] >= 15 && liveBattle.points[liveBattle.winnerId] <= 30);
   assert.ok(Number.isInteger(liveBattle.coinReward) && liveBattle.coinReward >= 10 && liveBattle.coinReward <= 15);
-  const normalBattleCoinReward = db.prepare("SELECT coins FROM users WHERE id = ?").get(liveBattle.winnerId).coins
+  const normalBattleCoinReward = (await db.get("SELECT coins FROM users WHERE id = ?", liveBattle.winnerId)).coins
     - (liveBattle.winnerId === seller.user.id ? sellerCoinsBeforeBattle : bidderCoinsBeforeBattle);
   assert.equal(normalBattleCoinReward, liveBattle.coinReward);
-  assert.equal(db.prepare("SELECT battle_points FROM users WHERE id = ?").get(liveBattle.winnerId).battle_points, liveBattle.points[liveBattle.winnerId]);
-  assert.equal(db.prepare("SELECT coins FROM users WHERE id = ?").get(liveBattle.winnerId === seller.user.id ? bidder.user.id : seller.user.id).coins,
+  assert.equal((await db.get("SELECT battle_points FROM users WHERE id = ?", liveBattle.winnerId)).battle_points, liveBattle.points[liveBattle.winnerId]);
+  assert.equal((await db.get("SELECT coins FROM users WHERE id = ?", liveBattle.winnerId === seller.user.id ? bidder.user.id : seller.user.id)).coins,
     liveBattle.winnerId === seller.user.id ? bidderCoinsBeforeBattle : sellerCoinsBeforeBattle);
   assert.equal(lastBattleAnswer.payload.coinReward, normalBattleCoinReward);
-  const sellerCoinsAfterNormalBattle = db.prepare("SELECT coins FROM users WHERE id = ?").get(seller.user.id).coins;
-  const bidderCoinsAfterNormalBattle = db.prepare("SELECT coins FROM users WHERE id = ?").get(bidder.user.id).coins;
+  const sellerCoinsAfterNormalBattle = (await db.get("SELECT coins FROM users WHERE id = ?", seller.user.id)).coins;
+  const bidderCoinsAfterNormalBattle = (await db.get("SELECT coins FROM users WHERE id = ?", bidder.user.id)).coins;
   const normalBattleNotifications = await request("/notifications", { cookie: liveBattle.winnerId === seller.user.id ? seller.cookie : bidder.cookie });
   const normalBattleNotification = normalBattleNotifications.payload.notifications.find((item) =>
     item.kind === "battle_finished" && item.data.battleId === battleInvite.payload.id);
@@ -571,8 +565,7 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
   const repeatBattleView = await request("/battles", { cookie: bidder.cookie });
   const repeatQuestion = repeatBattleView.payload.battles.find((item) => item.id === repeatedBattle).question;
   assert.ok(repeatQuestion);
-  const repeatedQuestionStored = JSON.parse(db.prepare("SELECT current_question_json FROM battles WHERE id = ?")
-    .get(repeatedBattle).current_question_json);
+  const repeatedQuestionStored = JSON.parse((await db.get("SELECT current_question_json FROM battles WHERE id = ?", repeatedBattle)).current_question_json);
   const previousSellerCardAnswers = liveBattle.log
     .filter((entry) => entry.cardTitle === "Seller Battle One" && entry.defender === bidder.user.id)
     .map((entry) => entry.answer)
@@ -583,7 +576,7 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
     assert.equal(previousSellerCardQuestions.includes(repeatQuestion.prompt), false, "a returning player should not see the same question again");
     assert.equal(previousSellerCardAnswers.includes(repeatedQuestionStored.options[repeatedQuestionStored.correctIndex]), false, "a returning player should not see the same answer again");
   }
-  db.prepare("UPDATE battles SET status = 'cancelled' WHERE id = ?").run(repeatedBattle);
+  await db.run("UPDATE battles SET status = 'cancelled' WHERE id = ?", repeatedBattle);
   const forfeitableInvite = await request("/battles", {
     method: "POST",
     cookie: seller.cookie,
@@ -610,9 +603,9 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
   assert.equal(completedByForfeit.winnerId, bidder.user.id);
   assert.ok(completedByForfeit.points[bidder.user.id] >= 15 && completedByForfeit.points[bidder.user.id] <= 30);
   assert.equal(completedByForfeit.coinReward, 0);
-  assert.equal(db.prepare("SELECT coins FROM users WHERE id = ?").get(seller.user.id).coins, sellerCoinsAfterNormalBattle);
-  assert.equal(db.prepare("SELECT coins FROM users WHERE id = ?").get(bidder.user.id).coins, bidderCoinsAfterNormalBattle);
-  assert.equal(db.prepare("SELECT battle_points FROM users WHERE id = ?").get(bidder.user.id).battle_points,
+  assert.equal((await db.get("SELECT coins FROM users WHERE id = ?", seller.user.id)).coins, sellerCoinsAfterNormalBattle);
+  assert.equal((await db.get("SELECT coins FROM users WHERE id = ?", bidder.user.id)).coins, bidderCoinsAfterNormalBattle);
+  assert.equal((await db.get("SELECT battle_points FROM users WHERE id = ?", bidder.user.id)).battle_points,
     (liveBattle.winnerId === bidder.user.id ? liveBattle.points[bidder.user.id] : 0) + completedByForfeit.points[bidder.user.id]);
   const invalidRepeatedForfeit = await request(`/battles/${forfeitableInvite.payload.id}/forfeit`, {
     method: "POST",
@@ -637,17 +630,17 @@ test("authenticated API supports wallet auctions, friends, secure trades, and lo
   assert.deepEqual(guild.payload.leaderboard.map(({ username }) => username).sort(), ["bidder", "seller"]);
   assert.equal(guild.payload.leaderboard.find((member) => member.username === "bidder").isYou, true);
   assert.equal(guild.payload.leaderboard.find((member) => member.username === "bidder").battlePoints,
-    db.prepare("SELECT battle_points FROM users WHERE id = ?").get(bidder.user.id).battle_points);
+    (await db.get("SELECT battle_points FROM users WHERE id = ?", bidder.user.id)).battle_points);
   assert.equal("email" in guild.payload.leaderboard[0], false);
   const bidderFriends = await request("/friends", { cookie: bidder.cookie });
   assert.equal(bidderFriends.payload.friends.find((friend) => friend.id === seller.user.id).battlePoints,
-    db.prepare("SELECT battle_points FROM users WHERE id = ?").get(seller.user.id).battle_points);
+    (await db.get("SELECT battle_points FROM users WHERE id = ?", seller.user.id)).battle_points);
   const bidderProfile = await request("/friends/" + seller.user.id + "/profile", { cookie: bidder.cookie });
   assert.equal(bidderProfile.payload.profile.stats.battlePoints,
-    db.prepare("SELECT battle_points FROM users WHERE id = ?").get(seller.user.id).battle_points);
+    (await db.get("SELECT battle_points FROM users WHERE id = ?", seller.user.id)).battle_points);
   const refreshedBidder = await request("/auth/me", { cookie: bidder.cookie });
-  assert.equal(refreshedBidder.payload.user.progression.battlePoints, db.prepare("SELECT battle_points FROM users WHERE id = ?").get(bidder.user.id).battle_points);
-  assert.equal(refreshedBidder.payload.user.coins, db.prepare("SELECT coins FROM users WHERE id = ?").get(bidder.user.id).coins);
+  assert.equal(refreshedBidder.payload.user.progression.battlePoints, (await db.get("SELECT battle_points FROM users WHERE id = ?", bidder.user.id)).battle_points);
+  assert.equal(refreshedBidder.payload.user.coins, (await db.get("SELECT coins FROM users WHERE id = ?", bidder.user.id)).coins);
 
   const visitor = await register("visitor@example.test", "visitor");
   const privateProfile = await request(`/friends/${seller.user.id}/profile`, { cookie: visitor.cookie });
